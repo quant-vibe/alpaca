@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-ci:
+    name: Rust fmt, clippy, test & SPDX audit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit, integration & doc tests
+        run: cargo test --locked
+
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+      - name: Audit permissive crate licenses (--all-features)
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          ALLOWED = {
+              "MIT",
+              "Apache-2.0",
+              "Apache-2.0 WITH LLVM-exception",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "0BSD",
+              "ISC",
+              "Zlib",
+              "Unicode-3.0",
+              "Unicode-DFS-2016",
+              "BSL-1.0",
+              "CC0-1.0",
+              "CDLA-Permissive-2.0",
+              "OpenSSL",
+              "Unlicense",
+          }
+
+          FORBIDDEN_SUBSTRINGS = ("GPL", "AGPL", "LGPL", "SSPL", "BUSL", "CC-BY-NC")
+
+          TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|/|[^\s()/]+")
+
+          def tokenize_spdx(expr: str) -> list[str]:
+              raw = TOKEN_RE.findall(expr)
+              # Re-join `<id> WITH <exception>` tokens as a single license identifier.
+              out: list[str] = []
+              i = 0
+              while i < len(raw):
+                  if i + 2 < len(raw) and raw[i + 1] == "WITH":
+                      out.append(f"{raw[i]} WITH {raw[i + 2]}")
+                      i += 3
+                  else:
+                      out.append(raw[i])
+                      i += 1
+              return out
+
+          def eval_spdx(expr: str) -> bool:
+              tokens = tokenize_spdx(expr)
+              pos = 0
+
+              def parse_or() -> bool:
+                  nonlocal pos
+                  val = parse_and()
+                  while pos < len(tokens) and tokens[pos] in ("OR", "/"):
+                      pos += 1
+                      rhs = parse_and()
+                      val = val or rhs
+                  return val
+
+              def parse_and() -> bool:
+                  nonlocal pos
+                  val = parse_atom()
+                  while pos < len(tokens) and tokens[pos] == "AND":
+                      pos += 1
+                      rhs = parse_atom()
+                      val = val and rhs
+                  return val
+
+              def parse_atom() -> bool:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return False
+                  tok = tokens[pos]
+                  if tok == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos >= len(tokens) or tokens[pos] != ")":
+                          return False
+                      pos += 1
+                      return val
+                  if tok in (")", "AND", "OR", "/"):
+                      return False
+                  pos += 1
+                  upper = tok.upper()
+                  if any(bad in upper for bad in FORBIDDEN_SUBSTRINGS):
+                      return False
+                  return tok in ALLOWED
+
+              return bool(tokens) and parse_or() and pos == len(tokens)
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--all-features", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          bad = []
+          for pkg in meta["packages"]:
+              lic = (pkg.get("license") or "").strip()
+              if not lic or not eval_spdx(lic):
+                  bad.append((pkg["name"], pkg["version"], lic or "<missing>"))
+          if bad:
+              print("Disallowed crate licenses detected:", bad, file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified permissive licenses for {len(meta['packages'])} Cargo packages (--all-features).")
+          PY

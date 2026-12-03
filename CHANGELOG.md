@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-02
+
+### Added
+- Initial dual-licensed (`MIT OR Apache-2.0`) async Rust client (`alpaca-markets`) built on `reqwest` (`rustls-tls`, `json`, `gzip`), `serde`, `chrono`, `thiserror`, `url`, and `percent-encoding`.
+- **Trading API v2**: `get_account`, `get_asset`, `get_option_contracts`, `get_prediction_contract`, `list_positions`, `get_position`, `list_orders`, `get_order`, `get_order_by_client_id`, `submit_order`, `submit_prediction_order`, `cancel_order`, `replace_order`, and `replace_prediction_order`.
+- **Market Data API v2 & Options v1beta1**: `get_stock_latest_quotes`, `get_stock_snapshots`, `get_option_latest_quotes`, `get_option_snapshots`, `get_prediction_latest_quote`, and `get_prediction_snapshots`.
+- **Kalshi-backed prediction market guards**:
+  - Canonical `EVENT:<MARKET_TICKER>:<YES|NO>` <-> `<MARKET_TICKER>.Y|.N` codec with strict `YES`/`NO` validation.
+  - Exact integer-cent `$0.01–$0.99` price validation and formatting without floating-point drift.
+  - Fail-closed rejection of simultaneous opposite-side (`YES` + `NO`) positions and open buy orders in the same market.
+- **Security & environment isolation**:
+  - Strict paper (`paper-api.alpaca.markets`, `PK...`) vs live (`api.alpaca.markets`, `AK...`) endpoint and key isolation.
+  - Explicit `ALPACA_ALLOW_LIVE_TRADING=1` opt-in guard for live mode.
+  - Automatic secret redaction in `Debug` output and HTTP error snippets, HTTP redirect blocking, and path-segment traversal protection.
+- Loopback mock-HTTP integration test suite, GitHub Actions cross-platform CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15`) with recursive-descent SPDX permissive-license audit, and tag-triggered Release workflow.
