@@ -17,6 +17,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt;
 
 const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -25,12 +26,22 @@ const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 /// Permissive-licensed async Alpaca Trading API v2 & Market Data v2 client.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AlpacaClient {
     config: AlpacaClientConfig,
     http: Client,
     trading_base: String,
     data_base: String,
+}
+
+impl fmt::Debug for AlpacaClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlpacaClient")
+            .field("config", &self.config)
+            .field("trading_base", &self.trading_base)
+            .field("data_base", &self.data_base)
+            .finish()
+    }
 }
 
 impl AlpacaClient {
@@ -50,12 +61,14 @@ impl AlpacaClient {
 
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let key_hdr = HeaderValue::from_str(config.credentials.api_key()).map_err(|_| {
+        let mut key_hdr = HeaderValue::from_str(config.credentials.api_key()).map_err(|_| {
             AlpacaError::Auth("Alpaca API key contains invalid HTTP header bytes".to_string())
         })?;
-        let sec_hdr = HeaderValue::from_str(config.credentials.api_secret()).map_err(|_| {
+        key_hdr.set_sensitive(true);
+        let mut sec_hdr = HeaderValue::from_str(config.credentials.api_secret()).map_err(|_| {
             AlpacaError::Auth("Alpaca API secret contains invalid HTTP header bytes".to_string())
         })?;
+        sec_hdr.set_sensitive(true);
         headers.insert("APCA-API-KEY-ID", key_hdr);
         headers.insert("APCA-API-SECRET-KEY", sec_hdr);
 
@@ -846,5 +859,42 @@ impl AlpacaClient {
             )
             .await?;
         Self::decode_snapshots_value(val, "prediction")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AlpacaCredentials, AlpacaEnvironment};
+
+    #[test]
+    fn client_debug_and_http_default_headers_redact_credentials() {
+        let raw_key = "PK_CANARY_KEY_987654321";
+        let raw_secret = "SK_CANARY_SECRET_ABCDEFGHIJKLMN";
+        let creds = AlpacaCredentials::new(AlpacaEnvironment::Paper, raw_key, raw_secret).unwrap();
+        let cfg = AlpacaClientConfig::for_environment(AlpacaEnvironment::Paper, creds, false);
+        let client = AlpacaClient::new(cfg).expect("construct AlpacaClient");
+
+        let client_dbg = format!("{client:?}");
+        assert!(
+            !client_dbg.contains(raw_key),
+            "AlpacaClient Debug leaked raw api_key: {client_dbg}"
+        );
+        assert!(
+            !client_dbg.contains(raw_secret),
+            "AlpacaClient Debug leaked raw api_secret: {client_dbg}"
+        );
+        assert!(client_dbg.contains("[REDACTED]"));
+
+        // Defense-in-depth: underlying reqwest::Client must also mark auth headers sensitive.
+        let http_dbg = format!("{:?}", client.http);
+        assert!(
+            !http_dbg.contains(raw_key),
+            "reqwest::Client Debug leaked api_key default header: {http_dbg}"
+        );
+        assert!(
+            !http_dbg.contains(raw_secret),
+            "reqwest::Client Debug leaked api_secret default header: {http_dbg}"
+        );
     }
 }
