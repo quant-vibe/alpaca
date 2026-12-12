@@ -335,15 +335,22 @@ pub fn validate_prediction_quote_bounds(
     Ok((bid_cents, ask_cents))
 }
 
-fn parse_nonzero_qty(raw: &str) -> bool {
+fn parse_nonzero_qty(raw: &str) -> Result<bool, AlpacaError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return false;
+        return Err(AlpacaError::Parse(
+            "missing or empty prediction position qty".to_string(),
+        ));
     }
-    trimmed
+    let val = trimmed
         .parse::<f64>()
-        .map(|v| v.is_finite() && v.abs() > 0.0)
-        .unwrap_or(false)
+        .map_err(|_| AlpacaError::Parse(format!("invalid prediction position qty: {raw:?}")))?;
+    if !val.is_finite() {
+        return Err(AlpacaError::Parse(format!(
+            "non-finite prediction position qty: {raw:?}"
+        )));
+    }
+    Ok(val.abs() > 0.0)
 }
 
 fn parse_positive_integer_qty(raw: &str) -> Result<u64, AlpacaError> {
@@ -373,16 +380,16 @@ pub fn validate_no_opposite_side_position(
 ) -> Result<(), AlpacaError> {
     let opposite = contract.outcome.opposite();
     for pos in existing_positions {
-        if !parse_nonzero_qty(&pos.qty) {
-            continue;
-        }
         let detected = PredictionContract::detect_with_outcome(
             &pos.symbol,
             Some(pos.asset_class.as_str()),
             pos.outcome.as_deref(),
         );
         if let Some(held) = detected {
-            if held.market_ticker == contract.market_ticker && held.outcome == opposite {
+            if held.market_ticker == contract.market_ticker
+                && held.outcome == opposite
+                && parse_nonzero_qty(&pos.qty)?
+            {
                 return Err(AlpacaError::Validation(format!(
                     "cannot hold simultaneous YES and NO positions in market {}: existing {} position (qty={}) conflicts with {} order",
                     contract.market_ticker,
@@ -483,9 +490,10 @@ pub fn validate_prediction_order_request(
         ));
     }
 
-    if req.stop_price.is_some() {
+    if req.stop_price.is_some() || req.trail_price.is_some() || req.trail_percent.is_some() {
         return Err(AlpacaError::Validation(
-            "stop_price is not supported for LIMIT-only prediction market contracts".to_string(),
+            "stop_price, trail_price, and trail_percent are not supported for LIMIT-only prediction market contracts"
+                .to_string(),
         ));
     }
 
@@ -676,6 +684,7 @@ mod tests {
             symbol: "KXCPI-26DEC-T3.0".to_string(),
             asset_class: Some(AssetClass::EventContract),
             qty: Some("5".to_string()),
+            notional: None,
             filled_qty: Some("0".to_string()),
             filled_avg_price: None,
             order_class: Some("simple".to_string()),
@@ -684,10 +693,13 @@ mod tests {
             time_in_force: "day".to_string(),
             limit_price: Some("0.40".to_string()),
             stop_price: None,
+            trail_price: None,
+            trail_percent: None,
             status: "new".to_string(),
             extended_hours: false,
             position_intent: None,
             outcome: Some("NO".to_string()),
+            parent_order_id: None,
             legs: None,
         };
         let buy_cpi_yes = CreateOrderRequest::prediction_limit(
@@ -698,5 +710,50 @@ mod tests {
             TimeInForce::Day,
         );
         assert!(validate_prediction_order_request(&buy_cpi_yes, &[], &[open_no_separate]).is_err());
+
+        // Malformed or empty opposite-side qty fails closed with Parse error instead of skipping
+        let bad_pos = Position {
+            asset_id: "a2".to_string(),
+            symbol: "KXCPI-26DEC-T3.0.N".to_string(),
+            exchange: "KALSHI".to_string(),
+            asset_class: AssetClass::EventContract,
+            avg_entry_price: "0.40".to_string(),
+            qty: "not-a-number".to_string(),
+            side: "long".to_string(),
+            market_value: None,
+            cost_basis: None,
+            current_price: None,
+            unrealized_pl: None,
+            unrealized_plpc: None,
+            outcome: Some("NO".to_string()),
+        };
+        assert!(matches!(
+            validate_prediction_order_request(&buy_cpi_yes, &[bad_pos], &[]),
+            Err(AlpacaError::Parse(_))
+        ));
+
+        let empty_pos = Position {
+            asset_id: "a3".to_string(),
+            symbol: "KXCPI-26DEC-T3.0.N".to_string(),
+            exchange: "KALSHI".to_string(),
+            asset_class: AssetClass::EventContract,
+            avg_entry_price: "0.40".to_string(),
+            qty: "   ".to_string(),
+            side: "long".to_string(),
+            market_value: None,
+            cost_basis: None,
+            current_price: None,
+            unrealized_pl: None,
+            unrealized_plpc: None,
+            outcome: Some("NO".to_string()),
+        };
+        assert!(matches!(
+            validate_prediction_order_request(&buy_cpi_yes, &[empty_pos], &[]),
+            Err(AlpacaError::Parse(_))
+        ));
+        assert!(
+            serde_json::from_str::<Position>(r#"{"symbol":"KXCPI-26DEC-T3.0.N","qty":null}"#)
+                .is_err()
+        );
     }
 }

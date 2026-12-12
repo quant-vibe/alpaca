@@ -1,4 +1,5 @@
 //! Mock-HTTP integration tests for `alpaca-markets` over a real loopback TCP server.
+#![cfg(feature = "http")]
 
 use alpaca_markets::{
     AlpacaClient, AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment, AlpacaError,

@@ -1,11 +1,11 @@
 //! Environment, credential isolation, and strict SSRF/paper-vs-live endpoint validation.
 
-use crate::error::AlpacaError;
+use crate::error::{redact_secrets, AlpacaError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
-use url::Url;
+use url::{Host, Url};
 
 /// Canonical Alpaca Paper Trading API v2 base URL.
 pub const ALPACA_PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
@@ -15,6 +15,34 @@ pub const ALPACA_LIVE_BASE_URL: &str = "https://api.alpaca.markets";
 pub const ALPACA_DATA_BASE_URL: &str = "https://data.alpaca.markets";
 /// Environment variable that must be set to `"1"` to unlock live trading via [`AlpacaCredentials::from_env`].
 pub const ALPACA_ALLOW_LIVE_TRADING_ENV: &str = "ALPACA_ALLOW_LIVE_TRADING";
+
+/// Strict production Alpaca host allowlist.
+pub const ALLOWED_ALPACA_HOSTS: &[&str] = &[
+    "paper-api.alpaca.markets",
+    "api.alpaca.markets",
+    "data.alpaca.markets",
+];
+
+/// Read and trim an environment variable from `env_override` (if provided) or process env.
+pub fn env_lookup(key: &str, env_override: Option<&HashMap<String, String>>) -> String {
+    match env_override {
+        Some(map) => map.get(key).cloned().unwrap_or_default(),
+        None => std::env::var(key).unwrap_or_default(),
+    }
+    .trim()
+    .to_string()
+}
+
+/// Return `true` when `base_url` parses to one of Alpaca's production trading hosts
+/// (`api.alpaca.markets` or `paper-api.alpaca.markets`).
+pub fn is_real_alpaca_host(base_url: &str) -> bool {
+    Url::parse(base_url.trim()).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("api.alpaca.markets")
+                || h.eq_ignore_ascii_case("paper-api.alpaca.markets")
+        })
+    })
+}
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
@@ -45,6 +73,11 @@ impl AlpacaEnvironment {
     }
 
     #[inline]
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    #[inline]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Paper => "paper",
@@ -67,6 +100,32 @@ impl AlpacaEnvironment {
             Self::Live => "api.alpaca.markets",
         }
     }
+}
+
+/// Strictly enforce `PK*` (paper) vs `AK*` (live) Alpaca key prefix partitioning.
+pub fn validate_key_prefix(
+    api_key: &str,
+    environment: AlpacaEnvironment,
+) -> Result<(), AlpacaError> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err(AlpacaError::Auth(format!(
+            "missing Alpaca API key for {} mode",
+            environment.as_str()
+        )));
+    }
+    let key_upper = trimmed.to_ascii_uppercase();
+    if environment.is_paper() && key_upper.starts_with("AK") {
+        return Err(AlpacaError::Auth(
+            "refusing live Alpaca key (AK...) in paper mode".to_string(),
+        ));
+    }
+    if !environment.is_paper() && key_upper.starts_with("PK") {
+        return Err(AlpacaError::Auth(
+            "refusing paper Alpaca key (PK...) in live mode".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Environment-isolated Alpaca API credentials with redacted `Debug` output.
@@ -94,19 +153,7 @@ impl AlpacaCredentials {
                 environment.as_str()
             )));
         }
-
-        let key_upper = self.api_key.to_ascii_uppercase();
-        if environment.is_paper() && key_upper.starts_with("AK") {
-            return Err(AlpacaError::Auth(
-                "refusing live Alpaca key (AK...) in paper mode".to_string(),
-            ));
-        }
-        if !environment.is_paper() && key_upper.starts_with("PK") {
-            return Err(AlpacaError::Auth(
-                "refusing paper Alpaca key (PK...) in live mode".to_string(),
-            ));
-        }
-        Ok(())
+        validate_key_prefix(&self.api_key, environment)
     }
 
     /// Construct credentials enforcing non-empty values and fail-closed `PK`/`AK` prefix isolation.
@@ -129,19 +176,20 @@ impl AlpacaCredentials {
         environment: AlpacaEnvironment,
         env_override: Option<&HashMap<String, String>>,
     ) -> Result<(Self, bool), AlpacaError> {
-        let lookup = |k: &str| -> String {
-            match env_override {
-                Some(map) => map.get(k).cloned().unwrap_or_default(),
-                None => std::env::var(k).unwrap_or_default(),
-            }
-            .trim()
-            .to_string()
-        };
+        Self::from_env_with_live_env(environment, env_override, ALPACA_ALLOW_LIVE_TRADING_ENV)
+    }
 
-        let allow_live = lookup(ALPACA_ALLOW_LIVE_TRADING_ENV) == "1";
+    /// Load credentials from isolated `ALPACA_PAPER_*` / `ALPACA_LIVE_*` environment variables,
+    /// requiring `live_unlock_env=1` when `environment` is [`AlpacaEnvironment::Live`].
+    pub fn from_env_with_live_env(
+        environment: AlpacaEnvironment,
+        env_override: Option<&HashMap<String, String>>,
+        live_unlock_env: &str,
+    ) -> Result<(Self, bool), AlpacaError> {
+        let allow_live = env_lookup(live_unlock_env, env_override) == "1";
         if !environment.is_paper() && !allow_live {
             return Err(AlpacaError::LiveExecutionLocked(format!(
-                "{ALPACA_ALLOW_LIVE_TRADING_ENV}=1 is required for live Alpaca trading"
+                "{live_unlock_env}=1 is required for live Alpaca trading"
             )));
         }
 
@@ -151,8 +199,8 @@ impl AlpacaCredentials {
             ("ALPACA_LIVE_API_KEY", "ALPACA_LIVE_SECRET_KEY")
         };
 
-        let key = lookup(key_var);
-        let secret = lookup(sec_var);
+        let key = env_lookup(key_var, env_override);
+        let secret = env_lookup(sec_var, env_override);
         if key.is_empty() || secret.is_empty() {
             return Err(AlpacaError::Auth(format!(
                 "missing {key_var} and {sec_var} for Alpaca {} mode",
@@ -175,7 +223,7 @@ impl AlpacaCredentials {
     }
 }
 
-/// Configuration for [`crate::AlpacaClient`].
+/// Configuration for the Alpaca client.
 #[derive(Clone)]
 pub struct AlpacaClientConfig {
     pub environment: AlpacaEnvironment,
@@ -195,8 +243,11 @@ impl fmt::Debug for AlpacaClientConfig {
         f.debug_struct("AlpacaClientConfig")
             .field("environment", &self.environment)
             .field("credentials", &self.credentials)
-            .field("trading_base_url", &self.trading_base_url)
-            .field("data_base_url", &self.data_base_url)
+            .field(
+                "trading_base_url",
+                &redact_secrets(&self.trading_base_url, &[]),
+            )
+            .field("data_base_url", &redact_secrets(&self.data_base_url, &[]))
             .field("allow_live_execution", &self.allow_live_execution)
             .field("allow_loopback_http", &self.allow_loopback_http)
             .field("connect_timeout", &self.connect_timeout)
@@ -235,29 +286,26 @@ impl AlpacaClientConfig {
     ) -> Result<Self, AlpacaError> {
         let (credentials, allow_live) = AlpacaCredentials::from_env(environment, env_override)?;
         let mut cfg = Self::for_environment(environment, credentials, allow_live);
-        let lookup = |k: &str| -> Option<String> {
-            let val = match env_override {
-                Some(map) => map.get(k).cloned(),
-                None => std::env::var(k).ok(),
-            }?;
-            let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
+        let lookup_non_empty = |k: &str| -> Option<String> {
+            let v = env_lookup(k, env_override);
+            if v.is_empty() {
                 None
             } else {
-                Some(trimmed)
+                Some(v)
             }
         };
-        if let Some(feed) = lookup("ALPACA_EQUITY_DATA_FEED").or_else(|| lookup("ALPACA_DATA_FEED"))
+        if let Some(feed) = lookup_non_empty("ALPACA_EQUITY_DATA_FEED")
+            .or_else(|| lookup_non_empty("ALPACA_DATA_FEED"))
         {
             cfg.equity_data_feed = feed.to_ascii_lowercase();
         }
-        if let Some(feed) = lookup("ALPACA_OPTIONS_DATA_FEED") {
+        if let Some(feed) = lookup_non_empty("ALPACA_OPTIONS_DATA_FEED") {
             cfg.options_data_feed = feed.to_ascii_lowercase();
         }
         Ok(cfg)
     }
 
-    /// Override base URLs for local loopback mock-HTTP testing (`http://127.0.0.1:<port>` only).
+    /// Override base URLs for local loopback HTTP testing (`http://127.0.0.1:<port>` only).
     pub fn with_loopback_urls(
         mut self,
         trading_base_url: impl Into<String>,
@@ -299,8 +347,12 @@ fn parse_clean_base_url(raw: &str) -> Result<Url, AlpacaError> {
             "endpoint URL must not be empty".to_string(),
         ));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| AlpacaError::InvalidEndpoint(format!("invalid URL {trimmed:?}: {e}")))?;
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        AlpacaError::InvalidEndpoint(format!(
+            "invalid URL: {}",
+            redact_secrets(&e.to_string(), &[])
+        ))
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AlpacaError::InvalidEndpoint(
             "endpoint URL must not embed credentials".to_string(),
@@ -314,29 +366,41 @@ fn parse_clean_base_url(raw: &str) -> Result<Url, AlpacaError> {
     Ok(parsed)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+fn is_strict_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
-/// Strictly validate an Alpaca Trading API base URL against the environment's host allowlist.
-pub fn validate_trading_url(
+/// Strictly validate an Alpaca Trading API base URL against the environment's host allowlist,
+/// returning the parsed [`Url`].
+pub fn validate_trading_url_parsed(
     raw: &str,
     environment: AlpacaEnvironment,
     allow_loopback_http: bool,
-) -> Result<String, AlpacaError> {
+) -> Result<Url, AlpacaError> {
     let parsed = parse_clean_base_url(raw)?;
     let scheme = parsed.scheme();
     let host = parsed
         .host_str()
         .ok_or_else(|| AlpacaError::InvalidEndpoint("endpoint missing host".to_string()))?
         .to_ascii_lowercase();
+    if host.ends_with('.') {
+        return Err(AlpacaError::InvalidEndpoint(
+            "trading endpoint host must not end with a trailing dot".to_string(),
+        ));
+    }
     let path = parsed.path().trim_end_matches('/');
 
     match scheme {
         "https" => {
             if !matches!(parsed.port(), None | Some(443)) {
                 return Err(AlpacaError::InvalidEndpoint(format!(
-                    "unexpected HTTPS port on trading endpoint {raw:?}"
+                    "unexpected HTTPS port on trading endpoint (port={:?})",
+                    parsed.port()
                 )));
             }
             let expected_host = environment.allowed_trading_host();
@@ -351,12 +415,12 @@ pub fn validate_trading_url(
                     "trading base URL must not include a path prefix (got {path:?})"
                 )));
             }
-            Ok(parsed.as_str().trim_end_matches('/').to_string())
+            Ok(parsed)
         }
         "http" => {
-            if !allow_loopback_http || !is_loopback_host(&host) {
+            if !allow_loopback_http || !is_strict_loopback(&parsed) {
                 return Err(AlpacaError::InvalidEndpoint(format!(
-                    "non-HTTPS trading endpoint {raw:?} rejected by host allowlist"
+                    "non-HTTPS trading endpoint host {host:?} rejected by host allowlist"
                 )));
             }
             let path_lower = path.to_ascii_lowercase();
@@ -370,7 +434,7 @@ pub fn validate_trading_url(
                     "refusing /paper loopback endpoint in live mode".to_string(),
                 ));
             }
-            Ok(parsed.as_str().trim_end_matches('/').to_string())
+            Ok(parsed)
         }
         other => Err(AlpacaError::InvalidEndpoint(format!(
             "unsupported URL scheme {other:?} for Alpaca trading endpoint"
@@ -378,21 +442,38 @@ pub fn validate_trading_url(
     }
 }
 
-/// Strictly validate an Alpaca Market Data API base URL against `data.alpaca.markets`.
-pub fn validate_data_url(raw: &str, allow_loopback_http: bool) -> Result<String, AlpacaError> {
+/// Strictly validate an Alpaca Trading API base URL against the environment's host allowlist.
+pub fn validate_trading_url(
+    raw: &str,
+    environment: AlpacaEnvironment,
+    allow_loopback_http: bool,
+) -> Result<String, AlpacaError> {
+    let parsed = validate_trading_url_parsed(raw, environment, allow_loopback_http)?;
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Strictly validate an Alpaca Market Data API base URL against `data.alpaca.markets`,
+/// returning the parsed [`Url`].
+pub fn validate_data_url_parsed(raw: &str, allow_loopback_http: bool) -> Result<Url, AlpacaError> {
     let parsed = parse_clean_base_url(raw)?;
     let scheme = parsed.scheme();
     let host = parsed
         .host_str()
         .ok_or_else(|| AlpacaError::InvalidEndpoint("data endpoint missing host".to_string()))?
         .to_ascii_lowercase();
+    if host.ends_with('.') {
+        return Err(AlpacaError::InvalidEndpoint(
+            "data endpoint host must not end with a trailing dot".to_string(),
+        ));
+    }
     let path = parsed.path().trim_end_matches('/');
 
     match scheme {
         "https" => {
             if !matches!(parsed.port(), None | Some(443)) {
                 return Err(AlpacaError::InvalidEndpoint(format!(
-                    "unexpected HTTPS port on data endpoint {raw:?}"
+                    "unexpected HTTPS port on data endpoint (port={:?})",
+                    parsed.port()
                 )));
             }
             if host != "data.alpaca.markets" {
@@ -405,20 +486,26 @@ pub fn validate_data_url(raw: &str, allow_loopback_http: bool) -> Result<String,
                     "data base URL must not include a path prefix (got {path:?})"
                 )));
             }
-            Ok(parsed.as_str().trim_end_matches('/').to_string())
+            Ok(parsed)
         }
         "http" => {
-            if !allow_loopback_http || !is_loopback_host(&host) {
+            if !allow_loopback_http || !is_strict_loopback(&parsed) {
                 return Err(AlpacaError::InvalidEndpoint(format!(
-                    "non-HTTPS data endpoint {raw:?} rejected by host allowlist"
+                    "non-HTTPS data endpoint host {host:?} rejected by host allowlist"
                 )));
             }
-            Ok(parsed.as_str().trim_end_matches('/').to_string())
+            Ok(parsed)
         }
         other => Err(AlpacaError::InvalidEndpoint(format!(
             "unsupported URL scheme {other:?} for Alpaca data endpoint"
         ))),
     }
+}
+
+/// Strictly validate an Alpaca Market Data API base URL against `data.alpaca.markets`.
+pub fn validate_data_url(raw: &str, allow_loopback_http: bool) -> Result<String, AlpacaError> {
+    let parsed = validate_data_url_parsed(raw, allow_loopback_http)?;
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 #[cfg(test)]
@@ -440,13 +527,19 @@ mod tests {
             validate_trading_url(ALPACA_PAPER_BASE_URL, AlpacaEnvironment::Live, false).is_err()
         );
 
-        // Arbitrary host (SSRF) must fail closed
+        // Arbitrary host (SSRF) and trailing dot must fail closed
         assert!(
             validate_trading_url("https://evil.example.com", AlpacaEnvironment::Paper, false)
                 .is_err()
         );
         assert!(validate_trading_url(
             "https://paper-api.alpaca.markets.evil.com",
+            AlpacaEnvironment::Paper,
+            false
+        )
+        .is_err());
+        assert!(validate_trading_url(
+            "https://paper-api.alpaca.markets.",
             AlpacaEnvironment::Paper,
             false
         )
@@ -483,7 +576,11 @@ mod tests {
         // Data host validation
         assert!(validate_data_url(ALPACA_DATA_BASE_URL, false).is_ok());
         assert!(validate_data_url("https://paper-api.alpaca.markets", false).is_err());
+        assert!(validate_data_url("https://data.alpaca.markets.", false).is_err());
         assert!(validate_data_url("http://127.0.0.1:9000", true).is_ok());
+        assert!(is_real_alpaca_host(ALPACA_PAPER_BASE_URL));
+        assert!(is_real_alpaca_host(ALPACA_LIVE_BASE_URL));
+        assert!(!is_real_alpaca_host("http://127.0.0.1:9000"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "alpaca-markets"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
@@ -15,10 +15,14 @@ categories = ["api-bindings", "finance", "asynchronous"]
 name = "alpaca_markets"
 path = "src/lib.rs"
 
+[features]
+default = ["http"]
+http = ["dep:reqwest"]
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
