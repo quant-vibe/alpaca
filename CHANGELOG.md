@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-12
+
+### Added
+- Optional `http` feature (enabled by default); `--no-default-features` builds lightweight/WASM-compatible models, OCC symbol codecs, endpoint/credential validation, and order validation without pulling in `reqwest`.
+- `symbols` module: canonical OCC option parsing/formatting (`parse_occ_option_symbol`, `format_occ_option_symbol`, `format_occ_option_symbol_compact`, `is_occ_option_symbol`), US share-class ticker normalization (`BRK-B` <-> `BRK.B`) preserving foreign exchange suffixes (`.L`, `.T`, `.V`, `.F`, `.S`), `to_alpaca_wire_symbol`, RFC 3986 path/query encoders, and `validate_client_order_id`.
+- `validation` module: client-side fail-closed order canonicalization (`canonicalize_standard_order_request`, `canonicalize_replace_order_request`) covering `qty` XOR `notional`, order-type price geometry, `extended_hours=true` rules, and bracket/OTO/OCO directional leg checks.
+- Unified Trading API v2 & Market Data v2 methods: `get_clock`, `get_option_contracts_page`, `list_fill_activities`, `submit_order_idempotent`, `get_stock_latest_quote`, `get_stock_bars`, and automatic `next_page_token` pagination with repeated-token cycle detection across bars, snapshots, and option contract chains.
+- `Account::verify_health` (`PA*` paper vs live account partitioning), `Asset::is_overnight_tradable` (fail-closed `overnight_halted` check), `build_alpaca_http_client`, and pattern-based credential/header/URI/query secret redaction (`redact_secrets`, `sanitize_error_body`).
+- Ambiguous HTTP 5xx/transport recovery in `submit_order` via `GET /v2/orders:by_client_order_id` when `client_order_id` is set.
+- Real loopback TCP HTTP integration tests covering quotes, bars, pagination, share-class normalization, idempotent recovery, client-side validation, redirect blocking, and redaction.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

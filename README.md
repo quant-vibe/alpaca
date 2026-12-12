@@ -16,9 +16,11 @@ Add `alpaca-markets` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-alpaca-markets = { git = "https://github.com/quant-vibe/alpaca", tag = "v0.1.0" }
+alpaca-markets = { git = "https://github.com/quant-vibe/alpaca", tag = "v0.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+Disable default features (`default-features = false`) for lightweight / WASM builds that only need typed models, OCC/share-class symbol codecs (`symbols`), endpoint/credential validation (`config`), and order validation (`validation`) without `reqwest`.
 
 ## Environment Variables
 

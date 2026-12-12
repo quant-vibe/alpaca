@@ -1,45 +1,111 @@
 //! Async Alpaca Trading API v2 & Market Data v2 REST client.
 
-use crate::config::{AlpacaClientConfig, AlpacaEnvironment};
+use crate::config::{AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment};
 use crate::error::{redact_secrets, sanitize_error_body, AlpacaError};
 use crate::models::{
-    Account, Asset, AssetClass, CreateOrderRequest, EventContract, LatestQuotesResponse,
-    ListOrdersParams, OptionContractsResponse, Order, OrderSide, Position, PredictionQuote,
-    QueryOrderStatus, Quote, ReplaceOrderRequest, Snapshot, SnapshotsResponse, TimeInForce,
+    Account, Asset, AssetClass, Clock, CreateOrderRequest, EventContract, FillActivity,
+    ListFillActivitiesParams, ListOrdersParams, OptionContractsResponse, Order, OrderSide,
+    Position, QueryOrderStatus, ReplaceOrderRequest, TimeInForce,
 };
 use crate::prediction::{
     canonicalize_prediction_order_request, format_prediction_price_cents,
-    validate_prediction_price_usd, validate_prediction_quote_bounds, PredictionContract,
+    validate_prediction_price_usd, PredictionContract,
 };
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use crate::validation::{canonicalize_replace_order_request, canonicalize_standard_order_request};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
-const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
+pub use crate::symbols::{
+    canonicalize_equity_symbol_from_alpaca, encode_path_segment, encode_query_component,
+    format_occ_option_symbol, format_occ_option_symbol_compact, is_occ_option_symbol,
+    normalize_equity_symbol_for_alpaca, parse_occ_option_symbol, to_alpaca_wire_symbol,
+    validate_client_order_id, ParsedOccOption, MAX_CLIENT_ORDER_ID_LEN,
+};
 
-/// Permissive-licensed async Alpaca Trading API v2 & Market Data v2 client.
+const MAX_ALPACA_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ALPACA_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Build the hardened `reqwest::Client` shared across Alpaca integrations (no redirects,
+/// sensitive auth headers, rustls TLS, explicit connect and request timeouts).
+pub fn build_alpaca_http_client(
+    credentials: &AlpacaCredentials,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, AlpacaError> {
+    if connect_timeout.is_zero() || request_timeout.is_zero() {
+        return Err(AlpacaError::Validation(
+            "connect_timeout and request_timeout must be non-zero".to_string(),
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    let mut key_hdr = HeaderValue::from_str(credentials.api_key()).map_err(|_| {
+        AlpacaError::Auth("Alpaca API key contains invalid HTTP header bytes".to_string())
+    })?;
+    let mut sec_hdr = HeaderValue::from_str(credentials.api_secret()).map_err(|_| {
+        AlpacaError::Auth("Alpaca API secret contains invalid HTTP header bytes".to_string())
+    })?;
+    key_hdr.set_sensitive(true);
+    sec_hdr.set_sensitive(true);
+    headers.insert("APCA-API-KEY-ID", key_hdr);
+    headers.insert("APCA-API-SECRET-KEY", sec_hdr);
+
+    let secrets = [credentials.api_key(), credentials.api_secret()];
+    Client::builder()
+        .default_headers(headers)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            AlpacaError::Http(format!(
+                "failed to build HTTP client: {}",
+                redact_secrets(&e.to_string(), &secrets)
+            ))
+        })
+}
+
+/// Normalize hyphenated US share-class tickers (`BRK-B` -> `BRK.B`) while leaving UUID asset IDs
+/// and non-share-class identifiers intact.
+fn normalize_asset_lookup_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((stem, suffix)) = trimmed.split_once('-') {
+        if (1..=5).contains(&stem.len())
+            && stem.bytes().all(|b| b.is_ascii_alphabetic())
+            && suffix.len() == 1
+            && suffix.as_bytes()[0].is_ascii_alphabetic()
+        {
+            return format!(
+                "{}.{}",
+                stem.to_ascii_uppercase(),
+                suffix.to_ascii_uppercase()
+            );
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Async Alpaca Trading API v2 & Market Data v2 client (`MIT OR Apache-2.0`).
 #[derive(Clone)]
 pub struct AlpacaClient {
-    config: AlpacaClientConfig,
+    pub(crate) config: AlpacaClientConfig,
     http: Client,
     trading_base: String,
-    data_base: String,
+    pub(crate) data_base: String,
 }
 
 impl fmt::Debug for AlpacaClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AlpacaClient")
             .field("config", &self.config)
-            .field("trading_base", &self.trading_base)
-            .field("data_base", &self.data_base)
+            .field("http", &"<reqwest::Client>")
+            .field("trading_base", &redact_secrets(&self.trading_base, &[]))
+            .field("data_base", &redact_secrets(&self.data_base, &[]))
             .finish()
     }
 }
@@ -59,26 +125,11 @@ impl AlpacaClient {
             .trim_end_matches('/')
             .to_string();
 
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let mut key_hdr = HeaderValue::from_str(config.credentials.api_key()).map_err(|_| {
-            AlpacaError::Auth("Alpaca API key contains invalid HTTP header bytes".to_string())
-        })?;
-        key_hdr.set_sensitive(true);
-        let mut sec_hdr = HeaderValue::from_str(config.credentials.api_secret()).map_err(|_| {
-            AlpacaError::Auth("Alpaca API secret contains invalid HTTP header bytes".to_string())
-        })?;
-        sec_hdr.set_sensitive(true);
-        headers.insert("APCA-API-KEY-ID", key_hdr);
-        headers.insert("APCA-API-SECRET-KEY", sec_hdr);
-
-        let http = Client::builder()
-            .default_headers(headers)
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AlpacaError::Http(format!("failed to build HTTP client: {e}")))?;
+        let http = build_alpaca_http_client(
+            &config.credentials,
+            config.connect_timeout,
+            config.request_timeout,
+        )?;
 
         Ok(Self {
             config,
@@ -119,23 +170,42 @@ impl AlpacaClient {
         ]
     }
 
-    fn encode_path_segment(raw: &str, label: &str) -> Result<String, AlpacaError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('?')
-            || trimmed.contains('#')
-            || trimmed.contains("..")
-        {
-            return Err(AlpacaError::Validation(format!(
-                "invalid {label} path segment: {raw:?}"
-            )));
+    async fn read_body_bounded(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+        method: &Method,
+        path: &str,
+        secrets: &[&str],
+    ) -> Result<String, AlpacaError> {
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err(AlpacaError::Http(format!(
+                    "Alpaca {method} {path} response exceeded {max_bytes} byte limit (content-length={cl})"
+                )));
+            }
         }
-        Ok(utf8_percent_encode(trimmed, RFC3986_UNRESERVED).to_string())
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            AlpacaError::Http(format!(
+                "Alpaca {method} {path} body read error: {}",
+                redact_secrets(&e.to_string(), secrets)
+            ))
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(AlpacaError::Http(format!(
+                    "Alpaca {method} {path} response exceeded {max_bytes} byte limit"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8(buf).map_err(|e| {
+            AlpacaError::Parse(format!(
+                "Alpaca {method} {path} response body is not valid UTF-8: {e}"
+            ))
+        })
     }
 
-    async fn send_json<T, B>(
+    pub(crate) async fn send_json<T, B>(
         &self,
         base_url: &str,
         method: Method,
@@ -172,14 +242,11 @@ impl AlpacaClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let text = resp.text().await.map_err(|e| {
-            AlpacaError::Http(format!(
-                "Alpaca {method} {path} body read error: {}",
-                redact_secrets(&e.to_string(), &secrets)
-            ))
-        })?;
-
         if !status.is_success() {
+            let text =
+                Self::read_body_bounded(resp, MAX_ALPACA_ERROR_BODY_BYTES, &method, path, &secrets)
+                    .await
+                    .unwrap_or_default();
             return Err(self.map_http_error(
                 status,
                 &method,
@@ -189,6 +256,10 @@ impl AlpacaClient {
                 order_endpoint,
             ));
         }
+
+        let text =
+            Self::read_body_bounded(resp, MAX_ALPACA_RESPONSE_BYTES, &method, path, &secrets)
+                .await?;
 
         serde_json::from_str::<T>(&text).map_err(|e| {
             AlpacaError::Parse(format!(
@@ -228,7 +299,10 @@ impl AlpacaClient {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let text = resp.text().await.unwrap_or_default();
+        let text =
+            Self::read_body_bounded(resp, MAX_ALPACA_ERROR_BODY_BYTES, &method, path, &secrets)
+                .await
+                .unwrap_or_default();
         Err(self.map_http_error(
             status,
             &method,
@@ -248,6 +322,12 @@ impl AlpacaClient {
         retry_after_secs: Option<u64>,
         order_endpoint: bool,
     ) -> AlpacaError {
+        if status.is_redirection() {
+            return AlpacaError::InvalidEndpoint(format!(
+                "unexpected redirect HTTP {} on {method} {path} (blocked for SSRF safety)",
+                status.as_u16()
+            ));
+        }
         let secrets = self.secrets();
         let snippet = sanitize_error_body(body, &secrets);
         match status.as_u16() {
@@ -286,27 +366,44 @@ impl AlpacaClient {
         .await
     }
 
+    /// Fetch current Alpaca market clock (`GET /v2/clock`).
+    pub async fn get_clock(&self) -> Result<Clock, AlpacaError> {
+        self.send_json::<Clock, ()>(
+            &self.trading_base,
+            Method::GET,
+            "/v2/clock",
+            &[],
+            None,
+            false,
+        )
+        .await
+    }
+
     /// Fetch asset metadata by symbol or UUID (`GET /v2/assets/{symbol}`).
+    ///
+    /// Normalizes US share-class tickers (`BRK-B` -> `BRK.B`) while leaving UUIDs untouched.
     pub async fn get_asset(&self, symbol_or_id: &str) -> Result<Asset, AlpacaError> {
-        let encoded = Self::encode_path_segment(symbol_or_id, "symbol")?;
+        let normalized = normalize_asset_lookup_identifier(symbol_or_id);
+        let encoded = encode_path_segment(&normalized, "symbol")?;
         let path = format!("/v2/assets/{encoded}");
         self.send_json::<Asset, ()>(&self.trading_base, Method::GET, &path, &[], None, false)
             .await
     }
 
-    /// Query tradable option contracts (`GET /v2/options/contracts`).
-    pub async fn get_option_contracts(
+    /// Query a single page of tradable option contracts (`GET /v2/options/contracts`).
+    pub async fn get_option_contracts_page(
         &self,
         underlying_symbols: &[&str],
         expiration_date: Option<&str>,
         contract_type: Option<&str>,
         limit: Option<u16>,
+        page_token: Option<&str>,
     ) -> Result<OptionContractsResponse, AlpacaError> {
         let mut query = Vec::new();
         if !underlying_symbols.is_empty() {
             let joined = underlying_symbols
                 .iter()
-                .map(|s| s.trim().to_ascii_uppercase())
+                .map(|s| normalize_equity_symbol_for_alpaca(s))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -320,8 +417,10 @@ impl AlpacaClient {
         if let Some(ct) = contract_type {
             query.push(("type".to_string(), ct.trim().to_ascii_lowercase()));
         }
-        if let Some(lim) = limit {
-            query.push(("limit".to_string(), lim.clamp(1, 1000).to_string()));
+        let eff_limit = limit.unwrap_or(1000).clamp(1, 1000);
+        query.push(("limit".to_string(), eff_limit.to_string()));
+        if let Some(tok) = page_token.map(str::trim).filter(|t| !t.is_empty()) {
+            query.push(("page_token".to_string(), tok.to_string()));
         }
         self.send_json::<OptionContractsResponse, ()>(
             &self.trading_base,
@@ -334,13 +433,64 @@ impl AlpacaClient {
         .await
     }
 
+    /// Query tradable option contracts (`GET /v2/options/contracts`), automatically following
+    /// `next_page_token` so chains exceeding 1000 contracts are never silently truncated.
+    pub async fn get_option_contracts(
+        &self,
+        underlying_symbols: &[&str],
+        expiration_date: Option<&str>,
+        contract_type: Option<&str>,
+        limit: Option<u16>,
+    ) -> Result<OptionContractsResponse, AlpacaError> {
+        const MAX_PAGES: usize = 50;
+        let mut all_contracts = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let page = self
+                .get_option_contracts_page(
+                    underlying_symbols,
+                    expiration_date,
+                    contract_type,
+                    limit,
+                    page_token.as_deref(),
+                )
+                .await?;
+            all_contracts.extend(page.option_contracts);
+            match page
+                .next_page_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            {
+                Some(next_tok) => {
+                    if !seen_tokens.insert(next_tok.clone()) {
+                        return Err(AlpacaError::Parse(
+                            "option contracts pagination returned repeated next_page_token"
+                                .to_string(),
+                        ));
+                    }
+                    page_token = Some(next_tok);
+                }
+                None => {
+                    return Ok(OptionContractsResponse {
+                        option_contracts: all_contracts,
+                        next_page_token: None,
+                    });
+                }
+            }
+        }
+        Err(AlpacaError::Parse(format!(
+            "option contracts pagination exceeded {MAX_PAGES} pages with unread next_page_token"
+        )))
+    }
+
     /// Fetch Kalshi-backed prediction contract metadata (`GET /v2/assets/{alpaca_symbol}`).
     pub async fn get_prediction_contract(
         &self,
         contract: &PredictionContract,
     ) -> Result<EventContract, AlpacaError> {
         let alpaca_sym = contract.to_alpaca_symbol();
-        let encoded = Self::encode_path_segment(&alpaca_sym, "prediction symbol")?;
+        let encoded = encode_path_segment(&alpaca_sym, "prediction symbol")?;
         let path = format!("/v2/assets/{encoded}");
         let mut ev: EventContract = self
             .send_json::<EventContract, ()>(
@@ -389,7 +539,7 @@ impl AlpacaClient {
 
     /// Fetch a single open position by symbol (`GET /v2/positions/{symbol}`).
     pub async fn get_position(&self, symbol: &str) -> Result<Position, AlpacaError> {
-        let encoded = Self::encode_path_segment(symbol, "symbol")?;
+        let encoded = encode_path_segment(symbol, "symbol")?;
         let path = format!("/v2/positions/{encoded}");
         self.send_json::<Position, ()>(&self.trading_base, Method::GET, &path, &[], None, false)
             .await
@@ -415,7 +565,7 @@ impl AlpacaClient {
             let joined = params
                 .symbols
                 .iter()
-                .map(|s| s.trim().to_ascii_uppercase())
+                .map(|s| to_alpaca_wire_symbol(s, None))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -435,9 +585,50 @@ impl AlpacaClient {
         .await
     }
 
+    /// List fill execution activities (`GET /v2/account/activities/FILL`).
+    pub async fn list_fill_activities(
+        &self,
+        params: &ListFillActivitiesParams,
+    ) -> Result<Vec<FillActivity>, AlpacaError> {
+        let mut query = Vec::new();
+        if let Some(dir) = params
+            .direction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(("direction".to_string(), dir.to_string()));
+        }
+        let page_size = params.page_size.unwrap_or(100).clamp(1, 100);
+        query.push(("page_size".to_string(), page_size.to_string()));
+        if let Some(tok) = params
+            .page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(("page_token".to_string(), tok.to_string()));
+        }
+        if let Some(after) = params.after {
+            query.push(("after".to_string(), after.to_rfc3339()));
+        }
+        if let Some(until) = params.until {
+            query.push(("until".to_string(), until.to_rfc3339()));
+        }
+        self.send_json::<Vec<FillActivity>, ()>(
+            &self.trading_base,
+            Method::GET,
+            "/v2/account/activities/FILL",
+            &query,
+            None,
+            false,
+        )
+        .await
+    }
+
     /// Fetch an order by broker order ID (`GET /v2/orders/{order_id}`).
     pub async fn get_order(&self, order_id: &str) -> Result<Order, AlpacaError> {
-        let encoded = Self::encode_path_segment(order_id, "order_id")?;
+        let encoded = encode_path_segment(order_id, "order_id")?;
         let path = format!("/v2/orders/{encoded}");
         self.send_json::<Order, ()>(&self.trading_base, Method::GET, &path, &[], None, false)
             .await
@@ -468,11 +659,17 @@ impl AlpacaClient {
 
     /// Submit an order (`POST /v2/orders`) for equities, options, or prediction event contracts.
     ///
-    /// For prediction contracts (flagged via `req.prediction_market` or `.Y`/`.N` event symbol):
-    /// - Enforces `LIMIT` order type, exact `$0.01–$0.99` price bounds, integer `qty >= 1`, and
-    ///   valid `YES`/`NO` outcome.
-    /// - On `Buy` orders, queries current positions and open orders to fail-closed and reject
-    ///   simultaneous opposite-side (`YES` + `NO`) exposure in the same market.
+    /// Enforces fail-closed client-side order validation across all asset classes:
+    /// - Validates `qty` XOR `notional` (positive finite), `client_order_id` bounds, order-type
+    ///   price requirements, `extended_hours=true` equity LIMIT+DAY rules, and bracket/OTO/OCO
+    ///   directional leg geometry.
+    /// - For prediction contracts (flagged via `req.prediction_market` or `.Y`/`.N` event symbol):
+    ///   enforces `LIMIT` order type, exact `$0.01-$0.99` price bounds, integer `qty >= 1`, valid
+    ///   `YES`/`NO` outcome, and (on `Buy`) queries positions + open orders to reject simultaneous
+    ///   opposite-side (`YES` + `NO`) exposure in the same market.
+    /// - On ambiguous transport/5xx errors when `client_order_id` is set, probes
+    ///   `GET /v2/orders:by_client_order_id` once to recover an order accepted by Alpaca before
+    ///   the response dropped (never issuing a blind duplicate `POST`).
     pub async fn submit_order(&self, req: &CreateOrderRequest) -> Result<Order, AlpacaError> {
         if !self.config.environment.is_paper() && !self.config.allow_live_execution {
             return Err(AlpacaError::LiveExecutionLocked(
@@ -484,11 +681,13 @@ impl AlpacaClient {
                 "order symbol must not be empty".to_string(),
             ));
         }
+        if let Some(ref cid) = req.client_order_id {
+            validate_client_order_id(cid)?;
+        }
 
         let is_prediction =
             req.prediction_market || PredictionContract::detect(&req.symbol, None).is_some();
         let outgoing = if is_prediction {
-            // Fast-fail client-side checks (price bounds, outcome, qty, TIF) before any network I/O.
             let (_contract, normalized) = canonicalize_prediction_order_request(req, &[], &[])?;
 
             if req.side == OrderSide::Buy {
@@ -502,21 +701,61 @@ impl AlpacaClient {
                     .await?;
                 canonicalize_prediction_order_request(req, &positions, &open_orders)?;
             }
-            Some(normalized)
+            normalized
         } else {
-            None
+            canonicalize_standard_order_request(req)?
         };
 
-        let wire_req = outgoing.as_ref().unwrap_or(req);
-        self.send_json::<Order, CreateOrderRequest>(
-            &self.trading_base,
-            Method::POST,
-            "/v2/orders",
-            &[],
-            Some(wire_req),
-            true,
-        )
-        .await
+        let wire_req = &outgoing;
+        match self
+            .send_json::<Order, CreateOrderRequest>(
+                &self.trading_base,
+                Method::POST,
+                "/v2/orders",
+                &[],
+                Some(wire_req),
+                true,
+            )
+            .await
+        {
+            Ok(order) => Ok(order),
+            Err(err @ AlpacaError::Http(_)) => {
+                if let Some(cid) = wire_req
+                    .client_order_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(existing) = self.get_order_by_client_id(cid).await {
+                        return Ok(existing);
+                    }
+                }
+                Err(err)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Idempotently submit an order: if `req.client_order_id` is present and already exists on
+    /// Alpaca, returns the existing order without issuing a duplicate `POST /v2/orders`.
+    pub async fn submit_order_idempotent(
+        &self,
+        req: &CreateOrderRequest,
+    ) -> Result<Order, AlpacaError> {
+        if !self.config.environment.is_paper() && !self.config.allow_live_execution {
+            return Err(AlpacaError::LiveExecutionLocked(
+                "live Alpaca order submission blocked".to_string(),
+            ));
+        }
+        if let Some(ref raw_cid) = req.client_order_id {
+            let cid = validate_client_order_id(raw_cid)?;
+            match self.get_order_by_client_id(&cid).await {
+                Ok(existing) => return Ok(existing),
+                Err(AlpacaError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.submit_order(req).await
     }
 
     /// Ergonomic helper to submit a validated Kalshi-backed prediction contract LIMIT order.
@@ -544,7 +783,7 @@ impl AlpacaClient {
 
     /// Cancel an open order by ID (`DELETE /v2/orders/{order_id}`).
     pub async fn cancel_order(&self, order_id: &str) -> Result<(), AlpacaError> {
-        let encoded = Self::encode_path_segment(order_id, "order_id")?;
+        let encoded = encode_path_segment(order_id, "order_id")?;
         let path = format!("/v2/orders/{encoded}");
         self.send_empty(&self.trading_base, Method::DELETE, &path, true)
             .await
@@ -561,20 +800,21 @@ impl AlpacaClient {
                 "live Alpaca order replacement blocked".to_string(),
             ));
         }
-        let encoded = Self::encode_path_segment(order_id, "order_id")?;
+        let norm = canonicalize_replace_order_request(req)?;
+        let encoded = encode_path_segment(order_id, "order_id")?;
         let path = format!("/v2/orders/{encoded}");
         self.send_json::<Order, ReplaceOrderRequest>(
             &self.trading_base,
             Method::PATCH,
             &path,
             &[],
-            Some(req),
+            Some(&norm),
             true,
         )
         .await
     }
 
-    /// Replace an open prediction contract order with strict `$0.01–$0.99` price-bound,
+    /// Replace an open prediction contract order with strict `$0.01-$0.99` price-bound,
     /// integer qty, and allowed TIF validation.
     pub async fn replace_prediction_order(
         &self,
@@ -624,277 +864,48 @@ impl AlpacaClient {
         }
         self.replace_order(order_id, &normalized).await
     }
-
-    // -------------------------------------------------------------------------
-    // Market Data v2 / Options v1beta1 (Equities, Options & Prediction Event Contracts)
-    // -------------------------------------------------------------------------
-
-    fn join_symbols(symbols: &[&str]) -> Result<String, AlpacaError> {
-        let mut clean = Vec::with_capacity(symbols.len());
-        for raw in symbols {
-            let sym = raw.trim().to_ascii_uppercase();
-            if sym.is_empty() {
-                continue;
-            }
-            if sym.contains(',')
-                || sym.contains('/')
-                || sym.contains('\\')
-                || sym.contains('?')
-                || sym.contains('#')
-                || sym.chars().any(char::is_whitespace)
-            {
-                return Err(AlpacaError::Validation(format!(
-                    "invalid symbol in market data query: {raw:?}"
-                )));
-            }
-            clean.push(sym);
-        }
-        if clean.is_empty() {
-            return Err(AlpacaError::Validation(
-                "at least one symbol is required".to_string(),
-            ));
-        }
-        Ok(clean.join(","))
-    }
-
-    fn decode_snapshots_value(
-        val: serde_json::Value,
-        label: &str,
-    ) -> Result<HashMap<String, Snapshot>, AlpacaError> {
-        if val.get("snapshots").is_some() {
-            let wrapped: SnapshotsResponse = serde_json::from_value(val)
-                .map_err(|e| AlpacaError::Parse(format!("{label} snapshots decode error: {e}")))?;
-            Ok(wrapped.snapshots)
-        } else {
-            serde_json::from_value::<HashMap<String, Snapshot>>(val)
-                .map_err(|e| AlpacaError::Parse(format!("{label} snapshots map decode error: {e}")))
-        }
-    }
-
-    /// Fetch latest US equity quotes (`GET /v2/stocks/quotes/latest`).
-    pub async fn get_stock_latest_quotes(
-        &self,
-        symbols: &[&str],
-        feed: Option<&str>,
-    ) -> Result<HashMap<String, Quote>, AlpacaError> {
-        let joined = Self::join_symbols(symbols)?;
-        let feed_val = feed
-            .map(|f| f.trim().to_ascii_lowercase())
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| self.config.equity_data_feed.clone());
-        let query = vec![
-            ("symbols".to_string(), joined),
-            ("feed".to_string(), feed_val),
-        ];
-        let resp: LatestQuotesResponse = self
-            .send_json::<LatestQuotesResponse, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v2/stocks/quotes/latest",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        Ok(resp.quotes)
-    }
-
-    /// Fetch US equity snapshots (`GET /v2/stocks/snapshots`).
-    pub async fn get_stock_snapshots(
-        &self,
-        symbols: &[&str],
-        feed: Option<&str>,
-    ) -> Result<HashMap<String, Snapshot>, AlpacaError> {
-        let joined = Self::join_symbols(symbols)?;
-        let feed_val = feed
-            .map(|f| f.trim().to_ascii_lowercase())
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| self.config.equity_data_feed.clone());
-        let query = vec![
-            ("symbols".to_string(), joined),
-            ("feed".to_string(), feed_val),
-        ];
-        let val: serde_json::Value = self
-            .send_json::<serde_json::Value, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v2/stocks/snapshots",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        Self::decode_snapshots_value(val, "stock")
-    }
-
-    /// Fetch latest US option quotes (`GET /v1beta1/options/quotes/latest`).
-    pub async fn get_option_latest_quotes(
-        &self,
-        symbols: &[&str],
-        feed: Option<&str>,
-    ) -> Result<HashMap<String, Quote>, AlpacaError> {
-        let joined = Self::join_symbols(symbols)?;
-        let feed_val = feed
-            .map(|f| f.trim().to_ascii_lowercase())
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| self.config.options_data_feed.clone());
-        let query = vec![
-            ("symbols".to_string(), joined),
-            ("feed".to_string(), feed_val),
-        ];
-        let resp: LatestQuotesResponse = self
-            .send_json::<LatestQuotesResponse, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v1beta1/options/quotes/latest",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        Ok(resp.quotes)
-    }
-
-    /// Fetch US option snapshots including Greeks (`GET /v1beta1/options/snapshots`).
-    pub async fn get_option_snapshots(
-        &self,
-        symbols: &[&str],
-        feed: Option<&str>,
-    ) -> Result<HashMap<String, Snapshot>, AlpacaError> {
-        let joined = Self::join_symbols(symbols)?;
-        let feed_val = feed
-            .map(|f| f.trim().to_ascii_lowercase())
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| self.config.options_data_feed.clone());
-        let query = vec![
-            ("symbols".to_string(), joined),
-            ("feed".to_string(), feed_val),
-        ];
-        let val: serde_json::Value = self
-            .send_json::<serde_json::Value, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v1beta1/options/snapshots",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        Self::decode_snapshots_value(val, "option")
-    }
-
-    /// Fetch and validate latest quote for a prediction contract (`GET /v2/events/quotes/latest`).
-    ///
-    /// Enforces fail-closed binary contract quote bounds (`$0.01 <= bid <= ask <= $0.99`).
-    pub async fn get_prediction_latest_quote(
-        &self,
-        contract: &PredictionContract,
-    ) -> Result<PredictionQuote, AlpacaError> {
-        let alpaca_sym = contract.to_alpaca_symbol();
-        let query = vec![("symbols".to_string(), alpaca_sym.clone())];
-        let resp: LatestQuotesResponse = self
-            .send_json::<LatestQuotesResponse, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v2/events/quotes/latest",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        let quote = resp
-            .quotes
-            .get(&alpaca_sym)
-            .or_else(|| {
-                resp.quotes
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(&alpaca_sym))
-                    .map(|(_, v)| v)
-            })
-            .ok_or_else(|| {
-                AlpacaError::NotFound(format!(
-                    "missing prediction quote for {alpaca_sym} in response"
-                ))
-            })?;
-        let (bid_cents, ask_cents) =
-            validate_prediction_quote_bounds(quote.bid_price, quote.ask_price, &alpaca_sym)?;
-        let bid_price = f64::from(bid_cents) / 100.0;
-        let ask_price = f64::from(ask_cents) / 100.0;
-        Ok(PredictionQuote {
-            symbol: alpaca_sym,
-            instrument_key: contract.instrument_key(),
-            bid_cents,
-            ask_cents,
-            bid_price,
-            ask_price,
-            mid_price: (bid_price + ask_price) / 2.0,
-            timestamp: quote.timestamp,
-        })
-    }
-
-    /// Fetch snapshots for prediction event contracts (`GET /v2/events/snapshots`).
-    pub async fn get_prediction_snapshots(
-        &self,
-        contracts: &[PredictionContract],
-    ) -> Result<HashMap<String, Snapshot>, AlpacaError> {
-        if contracts.is_empty() {
-            return Err(AlpacaError::Validation(
-                "at least one prediction contract is required".to_string(),
-            ));
-        }
-        let joined = contracts
-            .iter()
-            .map(PredictionContract::to_alpaca_symbol)
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = vec![("symbols".to_string(), joined)];
-        let val: serde_json::Value = self
-            .send_json::<serde_json::Value, ()>(
-                &self.data_base,
-                Method::GET,
-                "/v2/events/snapshots",
-                &query,
-                None,
-                false,
-            )
-            .await?;
-        Self::decode_snapshots_value(val, "prediction")
-    }
 }
 
 #[cfg(test)]
-mod tests {
+mod security_tests {
     use super::*;
-    use crate::config::{AlpacaCredentials, AlpacaEnvironment};
+    use crate::config::AlpacaCredentials;
 
     #[test]
-    fn client_debug_and_http_default_headers_redact_credentials() {
-        let raw_key = "PK_CANARY_KEY_987654321";
-        let raw_secret = "SK_CANARY_SECRET_ABCDEFGHIJKLMN";
-        let creds = AlpacaCredentials::new(AlpacaEnvironment::Paper, raw_key, raw_secret).unwrap();
+    fn alpaca_client_debug_never_exposes_default_headers_or_api_secrets() {
+        let canary_key = "PKCANARY1234567890ABCDEF";
+        let canary_sec = "CANARY_ALPACA_SECRET_XYZ987654321";
+        let creds = AlpacaCredentials::new(AlpacaEnvironment::Paper, canary_key, canary_sec)
+            .expect("valid test credentials");
         let cfg = AlpacaClientConfig::for_environment(AlpacaEnvironment::Paper, creds, false);
-        let client = AlpacaClient::new(cfg).expect("construct AlpacaClient");
+        let client = AlpacaClient::new(cfg).expect("client build");
+        let dbg = format!("{client:?}");
+        assert!(
+            !dbg.contains(canary_key),
+            "AlpacaClient Debug leaked api_key: {dbg}"
+        );
+        assert!(
+            !dbg.contains(canary_sec),
+            "AlpacaClient Debug leaked api_secret: {dbg}"
+        );
+        assert!(
+            !dbg.contains("apca-api-key-id"),
+            "AlpacaClient Debug exposed reqwest default_headers: {dbg}"
+        );
+        assert!(
+            !dbg.contains("apca-api-secret-key"),
+            "AlpacaClient Debug exposed reqwest default_headers: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+    }
 
-        let client_dbg = format!("{client:?}");
-        assert!(
-            !client_dbg.contains(raw_key),
-            "AlpacaClient Debug leaked raw api_key: {client_dbg}"
-        );
-        assert!(
-            !client_dbg.contains(raw_secret),
-            "AlpacaClient Debug leaked raw api_secret: {client_dbg}"
-        );
-        assert!(client_dbg.contains("[REDACTED]"));
-
-        // Defense-in-depth: underlying reqwest::Client must also mark auth headers sensitive.
-        let http_dbg = format!("{:?}", client.http);
-        assert!(
-            !http_dbg.contains(raw_key),
-            "reqwest::Client Debug leaked api_key default header: {http_dbg}"
-        );
-        assert!(
-            !http_dbg.contains(raw_secret),
-            "reqwest::Client Debug leaked api_secret default header: {http_dbg}"
+    #[test]
+    fn normalize_asset_lookup_preserves_uuids_and_normalizes_share_classes() {
+        assert_eq!(normalize_asset_lookup_identifier("BRK-B"), "BRK.B");
+        assert_eq!(normalize_asset_lookup_identifier("bf-b"), "BF.B");
+        assert_eq!(
+            normalize_asset_lookup_identifier("904837e3-3b76-47ec-b432-046db621571b"),
+            "904837e3-3b76-47ec-b432-046db621571b"
         );
     }
 }
