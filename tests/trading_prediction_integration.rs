@@ -1,4 +1,4 @@
-//! Mock-HTTP integration tests for `alpaca-markets` over a real loopback TCP server.
+//! Trading, options, market data, and prediction-market integration tests over a real loopback TCP server.
 #![cfg(feature = "http")]
 
 use alpaca_markets::{
@@ -21,14 +21,14 @@ struct CapturedRequest {
 }
 
 #[derive(Clone)]
-struct MockResponse {
+struct LoopbackResponse {
     status: u16,
     reason: &'static str,
     headers: Vec<(String, String)>,
     body: String,
 }
 
-impl MockResponse {
+impl LoopbackResponse {
     fn json(status: u16, body: impl Into<String>) -> Self {
         let reason = match status {
             200 => "OK",
@@ -54,9 +54,9 @@ impl MockResponse {
     }
 }
 
-type RouterFn = Arc<dyn Fn(&CapturedRequest) -> MockResponse + Send + Sync>;
+type RouterFn = Arc<dyn Fn(&CapturedRequest) -> LoopbackResponse + Send + Sync>;
 
-async fn spawn_mock_server(router: RouterFn) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
+async fn spawn_loopback_server(router: RouterFn) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
@@ -158,7 +158,7 @@ fn paper_client_for(base_url: &str) -> AlpacaClient {
 #[tokio::test]
 async fn account_positions_orders_equities_options_and_market_data() {
     let router: RouterFn = Arc::new(|req| match (req.method.as_str(), req.target.as_str()) {
-        ("GET", "/v2/account") => MockResponse::json(
+        ("GET", "/v2/account") => LoopbackResponse::json(
             200,
             r#"{
                 "id": "acct-paper-1",
@@ -174,7 +174,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 "account_blocked": false
             }"#,
         ),
-        ("GET", "/v2/positions") => MockResponse::json(
+        ("GET", "/v2/positions") => LoopbackResponse::json(
             200,
             r#"[
                 {
@@ -222,7 +222,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
             let qty = v["qty"].as_str().unwrap_or("1");
             let limit = v["limit_price"].as_str().unwrap_or("140.00");
             let cid = v["client_order_id"].as_str().unwrap_or("cid-default");
-            MockResponse::json(
+            LoopbackResponse::json(
                 200,
                 format!(
                     r#"{{
@@ -241,7 +241,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 ),
             )
         }
-        ("PATCH", "/v2/orders/ord-created-1") => MockResponse::json(
+        ("PATCH", "/v2/orders/ord-created-1") => LoopbackResponse::json(
             200,
             r#"{
                 "id": "ord-replaced-2",
@@ -256,8 +256,8 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 "status": "new"
             }"#,
         ),
-        ("DELETE", "/v2/orders/ord-replaced-2") => MockResponse::json(204, ""),
-        ("GET", t) if t.starts_with("/v2/stocks/quotes/latest") => MockResponse::json(
+        ("DELETE", "/v2/orders/ord-replaced-2") => LoopbackResponse::json(204, ""),
+        ("GET", t) if t.starts_with("/v2/stocks/quotes/latest") => LoopbackResponse::json(
             200,
             r#"{
                 "quotes": {
@@ -265,7 +265,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        ("GET", t) if t.starts_with("/v2/stocks/snapshots") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v2/stocks/snapshots") => LoopbackResponse::json(
             200,
             r#"{
                 "NVDA": {
@@ -274,7 +274,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        ("GET", t) if t.starts_with("/v1beta1/options/quotes/latest") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v1beta1/options/quotes/latest") => LoopbackResponse::json(
             200,
             r#"{
                 "quotes": {
@@ -282,7 +282,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        ("GET", t) if t.starts_with("/v1beta1/options/snapshots") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v1beta1/options/snapshots") => LoopbackResponse::json(
             200,
             r#"{
                 "snapshots": {
@@ -294,7 +294,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        ("GET", t) if t.starts_with("/v2/events/quotes/latest") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v2/events/quotes/latest") => LoopbackResponse::json(
             200,
             r#"{
                 "quotes": {
@@ -302,7 +302,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        ("GET", t) if t.starts_with("/v2/events/snapshots") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v2/events/snapshots") => LoopbackResponse::json(
             200,
             r#"{
                 "snapshots": {
@@ -313,10 +313,10 @@ async fn account_positions_orders_equities_options_and_market_data() {
                 }
             }"#,
         ),
-        _ => MockResponse::json(404, r#"{"message":"not found"}"#),
+        _ => LoopbackResponse::json(404, r#"{"message":"not found"}"#),
     });
 
-    let (base_url, captured) = spawn_mock_server(router).await;
+    let (base_url, captured) = spawn_loopback_server(router).await;
     let client = paper_client_for(&base_url);
 
     // 1. Account & auth header verification
@@ -452,7 +452,7 @@ async fn account_positions_orders_equities_options_and_market_data() {
 #[tokio::test]
 async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() {
     let router: RouterFn = Arc::new(|req| match (req.method.as_str(), req.target.as_str()) {
-        ("GET", "/v2/positions") => MockResponse::json(
+        ("GET", "/v2/positions") => LoopbackResponse::json(
             200,
             r#"[
                 {
@@ -466,7 +466,7 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
                 }
             ]"#,
         ),
-        ("GET", t) if t.starts_with("/v2/orders") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v2/orders") => LoopbackResponse::json(
             200,
             r#"[
                 {
@@ -484,7 +484,7 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
                 }
             ]"#,
         ),
-        ("POST", "/v2/orders") => MockResponse::json(
+        ("POST", "/v2/orders") => LoopbackResponse::json(
             200,
             r#"{
                 "id": "ord-pred-ok",
@@ -500,17 +500,17 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
                 "status": "new"
             }"#,
         ),
-        ("GET", "/v2/assets/FAKEEQ.Y") => MockResponse::json(
+        ("GET", "/v2/assets/SYNTHEQ.Y") => LoopbackResponse::json(
             200,
             r#"{
-                "id": "a-fake-eq",
+                "id": "a-synth-eq",
                 "class": "us_equity",
-                "symbol": "FAKEEQ.Y",
+                "symbol": "SYNTHEQ.Y",
                 "status": "active",
                 "tradable": true
             }"#,
         ),
-        ("GET", "/v2/assets/KXFED-26DEC-T4.25.Y") => MockResponse::json(
+        ("GET", "/v2/assets/KXFED-26DEC-T4.25.Y") => LoopbackResponse::json(
             200,
             r#"{
                 "id": "a-ev-yes",
@@ -524,7 +524,7 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
             let v: serde_json::Value = serde_json::from_str(&req.body).unwrap();
             let lim = v["limit_price"].as_str().unwrap_or("0.56");
             let qty = v["qty"].as_str().unwrap_or("5");
-            MockResponse::json(
+            LoopbackResponse::json(
                 200,
                 format!(
                     r#"{{
@@ -543,7 +543,7 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
                 ),
             )
         }
-        ("GET", t) if t.starts_with("/v2/events/quotes/latest") => MockResponse::json(
+        ("GET", t) if t.starts_with("/v2/events/quotes/latest") => LoopbackResponse::json(
             200,
             r#"{
                 "quotes": {
@@ -551,10 +551,10 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
                 }
             }"#,
         ),
-        _ => MockResponse::json(404, r#"{"message":"not found"}"#),
+        _ => LoopbackResponse::json(404, r#"{"message":"not found"}"#),
     });
 
-    let (base_url, captured) = spawn_mock_server(router).await;
+    let (base_url, captured) = spawn_loopback_server(router).await;
     let client = paper_client_for(&base_url);
 
     let fed_yes = PredictionContract::new("KXFED-26DEC-T4.25", PredictionOutcome::Yes).unwrap();
@@ -705,8 +705,8 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
     }
 
     // 9. get_prediction_contract rejects non-prediction asset classes fail-closed
-    let fake_eq = PredictionContract::new("FAKEEQ", PredictionOutcome::Yes).unwrap();
-    let cls_err = client.get_prediction_contract(&fake_eq).await.unwrap_err();
+    let synth_eq = PredictionContract::new("SYNTHEQ", PredictionOutcome::Yes).unwrap();
+    let cls_err = client.get_prediction_contract(&synth_eq).await.unwrap_err();
     assert!(matches!(cls_err, AlpacaError::Validation(_)));
     let valid_ev = client
         .get_prediction_contract(&fed_yes)
@@ -718,17 +718,18 @@ async fn prediction_market_guards_block_bad_prices_and_opposite_side_exposure() 
 #[tokio::test]
 async fn error_mapping_redacts_secrets_and_parses_rate_limit() {
     let router: RouterFn = Arc::new(|req| match req.target.as_str() {
-        "/v2/account" => MockResponse::json(
+        "/v2/account" => LoopbackResponse::json(
             401,
             r#"{"message":"forbidden for PK_TEST_KEY_99 and SK_TEST_SECRET_88"}"#,
         ),
         t if t.starts_with("/v2/orders") => {
-            MockResponse::json(429, r#"{"message":"rate limit"}"#).with_header("Retry-After", "12")
+            LoopbackResponse::json(429, r#"{"message":"rate limit"}"#)
+                .with_header("Retry-After", "12")
         }
-        _ => MockResponse::json(404, r#"{"message":"missing"}"#),
+        _ => LoopbackResponse::json(404, r#"{"message":"missing"}"#),
     });
 
-    let (base_url, _) = spawn_mock_server(router).await;
+    let (base_url, _) = spawn_loopback_server(router).await;
     let client = paper_client_for(&base_url);
 
     let auth_err = client.get_account().await.unwrap_err();

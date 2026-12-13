@@ -8,6 +8,21 @@ use crate::models::{
 };
 use crate::symbols::{is_occ_option_symbol, validate_client_order_id};
 
+fn is_plain_unsigned_decimal(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.split_once('.') {
+        Some((whole, frac)) => {
+            !whole.is_empty()
+                && !frac.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => trimmed.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
 fn parse_positive_decimal_f64(raw: &str, label: &str) -> Result<f64, AlpacaError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -15,7 +30,7 @@ fn parse_positive_decimal_f64(raw: &str, label: &str) -> Result<f64, AlpacaError
             "{label} must not be empty"
         )));
     }
-    if trimmed.starts_with('+') || trimmed.contains(['e', 'E', '_', ' ']) {
+    if !is_plain_unsigned_decimal(trimmed) {
         return Err(AlpacaError::Validation(format!(
             "{label} must be a plain unsigned decimal number (got {raw:?})"
         )));
@@ -38,7 +53,10 @@ fn is_integral_decimal_str(raw: &str) -> bool {
     }
     match trimmed.split_once('.') {
         Some((w, f)) => {
-            !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) && f.bytes().all(|b| b == b'0')
+            !w.is_empty()
+                && !f.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && f.bytes().all(|b| b == b'0')
         }
         None => trimmed.bytes().all(|b| b.is_ascii_digit()),
     }

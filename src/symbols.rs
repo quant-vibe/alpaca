@@ -252,6 +252,11 @@ pub fn encode_query_component(raw: &str) -> String {
 
 /// Validate and percent-encode a single Alpaca URL path segment, blocking traversal/injection.
 pub fn encode_path_segment(raw: &str, label: &str) -> Result<String, AlpacaError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AlpacaError::Validation(format!(
+            "invalid {label} path segment: {raw:?}"
+        )));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed == "."
@@ -260,7 +265,6 @@ pub fn encode_path_segment(raw: &str, label: &str) -> Result<String, AlpacaError
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains("..")
-        || trimmed.chars().any(char::is_control)
     {
         return Err(AlpacaError::Validation(format!(
             "invalid {label} path segment: {raw:?}"
@@ -271,6 +275,11 @@ pub fn encode_path_segment(raw: &str, label: &str) -> Result<String, AlpacaError
 
 /// Validate an Alpaca `client_order_id` (non-empty after trim, `<= 128` chars, no control chars).
 pub fn validate_client_order_id(raw: &str) -> Result<String, AlpacaError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AlpacaError::Validation(
+            "client_order_id must not contain control characters".to_string(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AlpacaError::Validation(
@@ -282,11 +291,6 @@ pub fn validate_client_order_id(raw: &str) -> Result<String, AlpacaError> {
             "client_order_id exceeds {MAX_CLIENT_ORDER_ID_LEN} characters (got {})",
             trimmed.len()
         )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(AlpacaError::Validation(
-            "client_order_id must not contain control characters".to_string(),
-        ));
     }
     Ok(trimmed.to_string())
 }

@@ -704,3 +704,89 @@ async fn trading_endpoints_pagination_idempotency_recovery_and_security_guards()
     ));
     assert_eq!(recorded.lock().unwrap().len(), before_rep);
 }
+
+#[tokio::test]
+async fn cuj_pagination_multi_page_dst_timestamps_and_max_pages_cap() {
+    let bars_pages = Arc::new(AtomicUsize::new(0));
+    let snaps_pages = Arc::new(AtomicUsize::new(0));
+    let opts_pages = Arc::new(AtomicUsize::new(0));
+    let (bars_bg, snaps_bg, opts_bg) = (
+        Arc::clone(&bars_pages),
+        Arc::clone(&snaps_pages),
+        Arc::clone(&opts_pages),
+    );
+
+    let handler: HandlerFn = Arc::new(move |req| match req.target.as_str() {
+        t if t.starts_with("/v2/stocks/bars") && t.contains("timeframe=DST") => {
+            if t.contains("page_token=dst-p2") {
+                LoopbackResponse::json(
+                    200,
+                    r#"{"bars":{"AAPL":[{"t":"2026-03-08T03:30:00-04:00","o":191.0,"h":192.0,"l":190.5,"c":191.5,"v":500}]},"next_page_token":null}"#,
+                )
+            } else {
+                LoopbackResponse::json(
+                    200,
+                    r#"{"bars":{"AAPL":[{"t":"2026-03-08T01:30:00-05:00","o":190.0,"h":191.0,"l":189.5,"c":190.5,"v":400}]},"next_page_token":"dst-p2"}"#,
+                )
+            }
+        }
+        t if t.starts_with("/v2/stocks/bars") && t.contains("timeframe=OVERFLOW") => {
+            let n = bars_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            LoopbackResponse::json(
+                200,
+                format!(r#"{{"bars":{{}},"next_page_token":"bars-tok-{n}"}}"#),
+            )
+        }
+        t if t.starts_with("/v2/stocks/snapshots") && t.contains("feed=overflow") => {
+            let n = snaps_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            LoopbackResponse::json(
+                200,
+                format!(r#"{{"snapshots":{{}},"next_page_token":"snap-tok-{n}"}}"#),
+            )
+        }
+        t if t.starts_with("/v2/options/contracts") && t.contains("expiration_date=2098-12-31") => {
+            let n = opts_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            LoopbackResponse::json(
+                200,
+                format!(r#"{{"option_contracts":[],"next_page_token":"opt-tok-{n}"}}"#),
+            )
+        }
+        _ => LoopbackResponse::json(404, r#"{"message":"not found"}"#),
+    });
+
+    let (base_url, _) = spawn_loopback_server(handler).await;
+    let client = paper_client(&base_url);
+
+    let dst_bars = client
+        .get_stock_bars(&["AAPL"], &StockBarsParams::new("DST"))
+        .await
+        .expect("DST paginated bars");
+    assert_eq!(dst_bars["AAPL"].len(), 2);
+    assert_eq!(
+        (dst_bars["AAPL"][1].timestamp - dst_bars["AAPL"][0].timestamp).num_seconds(),
+        3600
+    );
+
+    let bars_err = client
+        .get_stock_bars(&["AAPL"], &StockBarsParams::new("OVERFLOW"))
+        .await
+        .unwrap_err();
+    assert!(matches!(bars_err, AlpacaError::Parse(_)) && bars_err.to_string().contains("50 pages"));
+    assert_eq!(bars_pages.load(Ordering::SeqCst), 50);
+
+    let snaps_err = client
+        .get_stock_snapshots(&["AAPL"], Some("overflow"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(snaps_err, AlpacaError::Parse(_)) && snaps_err.to_string().contains("50 pages")
+    );
+    assert_eq!(snaps_pages.load(Ordering::SeqCst), 50);
+
+    let opts_err = client
+        .get_option_contracts(&["AAPL"], Some("2098-12-31"), None, Some(10))
+        .await
+        .unwrap_err();
+    assert!(matches!(opts_err, AlpacaError::Parse(_)) && opts_err.to_string().contains("50 pages"));
+    assert_eq!(opts_pages.load(Ordering::SeqCst), 50);
+}
