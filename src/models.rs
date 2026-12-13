@@ -128,25 +128,38 @@ where
     }
 }
 
-fn de_f64_or_string<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let val = serde_json::Value::deserialize(deserializer)?;
+fn parse_f64_value<E: serde::de::Error>(val: serde_json::Value) -> Result<f64, E> {
     match val {
         serde_json::Value::Number(n) => n
             .as_f64()
             .filter(|v| v.is_finite())
-            .ok_or_else(|| serde::de::Error::custom("non-finite number")),
+            .ok_or_else(|| E::custom("non-finite number")),
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite())
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid numeric string {s:?}"))),
-        other => Err(serde::de::Error::custom(format!(
+            .ok_or_else(|| E::custom(format!("invalid numeric string {s:?}"))),
+        other => Err(E::custom(format!(
             "expected number or numeric string, got {other}"
         ))),
+    }
+}
+
+fn de_f64_or_string<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    parse_f64_value(serde_json::Value::deserialize(deserializer)?)
+}
+
+fn de_opt_f64_or_string<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => parse_f64_value(val).map(Some),
     }
 }
 
@@ -249,15 +262,11 @@ fn default_usd() -> String {
 }
 
 /// Alpaca Trading API v2 `/v2/assets/{symbol}` response.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Asset {
     #[serde(default, deserialize_with = "de_null_default")]
     pub id: String,
-    #[serde(
-        rename = "class",
-        alias = "asset_class",
-        default = "default_other_asset_class"
-    )]
+    #[serde(rename = "class", default = "default_other_asset_class")]
     pub asset_class: AssetClass,
     #[serde(default, deserialize_with = "de_null_default")]
     pub exchange: String,
@@ -280,6 +289,64 @@ pub struct Asset {
     pub attributes: Vec<String>,
     #[serde(default)]
     pub overnight_tradable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AssetWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(rename = "class", default)]
+    class_field: Option<AssetClass>,
+    #[serde(rename = "asset_class", default)]
+    asset_class_field: Option<AssetClass>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    exchange: String,
+    symbol: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    tradable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    marginable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    shortable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    easy_to_borrow: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    fractionable: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    attributes: Vec<String>,
+    #[serde(default)]
+    overnight_tradable: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for Asset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = AssetWire::deserialize(deserializer)?;
+        Ok(Self {
+            id: wire.id,
+            asset_class: wire
+                .class_field
+                .or(wire.asset_class_field)
+                .unwrap_or_else(default_other_asset_class),
+            exchange: wire.exchange,
+            symbol: wire.symbol,
+            name: wire.name,
+            status: wire.status,
+            tradable: wire.tradable,
+            marginable: wire.marginable,
+            shortable: wire.shortable,
+            easy_to_borrow: wire.easy_to_borrow,
+            fractionable: wire.fractionable,
+            attributes: wire.attributes,
+            overnight_tradable: wire.overnight_tradable,
+        })
+    }
 }
 
 impl Asset {
@@ -798,7 +865,7 @@ impl Default for ListOrdersParams {
 }
 
 /// Alpaca Trading API v2 `/v2/orders` response item.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Order {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -824,12 +891,7 @@ pub struct Order {
     pub filled_avg_price: Option<String>,
     #[serde(default)]
     pub order_class: Option<String>,
-    #[serde(
-        rename = "type",
-        alias = "order_type",
-        default,
-        deserialize_with = "de_null_default"
-    )]
+    #[serde(rename = "type", default, deserialize_with = "de_null_default")]
     pub order_type: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub side: String,
@@ -857,24 +919,116 @@ pub struct Order {
     pub legs: Option<Vec<Order>>,
 }
 
+#[derive(Deserialize)]
+struct OrderWire {
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    client_order_id: String,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    submitted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    filled_at: Option<DateTime<Utc>>,
+    symbol: String,
+    #[serde(default)]
+    asset_class: Option<AssetClass>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    qty: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    notional: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    filled_qty: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    filled_avg_price: Option<String>,
+    #[serde(default)]
+    order_class: Option<String>,
+    // Alpaca responses commonly emit BOTH `"order_type"` and `"type"`; accept both without
+    // Serde's `alias` duplicate-field error while preserving `"type"` precedence.
+    #[serde(rename = "type", default, deserialize_with = "de_null_default")]
+    type_field: String,
+    #[serde(rename = "order_type", default, deserialize_with = "de_null_default")]
+    legacy_order_type: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    side: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    time_in_force: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    limit_price: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    stop_price: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    trail_price: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    trail_percent: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    extended_hours: bool,
+    #[serde(default)]
+    position_intent: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    parent_order_id: Option<String>,
+    #[serde(default)]
+    legs: Option<Vec<Order>>,
+}
+
+impl<'de> Deserialize<'de> for Order {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = OrderWire::deserialize(deserializer)?;
+        let order_type = if !wire.type_field.trim().is_empty() {
+            wire.type_field
+        } else {
+            wire.legacy_order_type
+        };
+        Ok(Self {
+            id: wire.id,
+            client_order_id: wire.client_order_id,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+            submitted_at: wire.submitted_at,
+            filled_at: wire.filled_at,
+            symbol: wire.symbol,
+            asset_class: wire.asset_class,
+            qty: wire.qty,
+            notional: wire.notional,
+            filled_qty: wire.filled_qty,
+            filled_avg_price: wire.filled_avg_price,
+            order_class: wire.order_class,
+            order_type,
+            side: wire.side,
+            time_in_force: wire.time_in_force,
+            limit_price: wire.limit_price,
+            stop_price: wire.stop_price,
+            trail_price: wire.trail_price,
+            trail_percent: wire.trail_percent,
+            status: wire.status,
+            extended_hours: wire.extended_hours,
+            position_intent: wire.position_intent,
+            outcome: wire.outcome,
+            parent_order_id: wire.parent_order_id,
+            legs: wire.legs,
+        })
+    }
+}
+
 /// Alpaca Market Data v2 quote payload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Quote {
-    #[serde(rename = "t", alias = "timestamp")]
+    #[serde(rename = "t")]
     pub timestamp: DateTime<Utc>,
-    #[serde(
-        rename = "bp",
-        alias = "bid_price",
-        deserialize_with = "de_f64_or_string"
-    )]
+    #[serde(rename = "bp")]
     pub bid_price: f64,
     #[serde(rename = "bs", default)]
     pub bid_size: f64,
-    #[serde(
-        rename = "ap",
-        alias = "ask_price",
-        deserialize_with = "de_f64_or_string"
-    )]
+    #[serde(rename = "ap")]
     pub ask_price: f64,
     #[serde(rename = "as", default)]
     pub ask_size: f64,
@@ -884,6 +1038,60 @@ pub struct Quote {
     pub ask_exchange: Option<String>,
     #[serde(rename = "c", default)]
     pub conditions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct QuoteWire {
+    #[serde(rename = "t", default)]
+    t: Option<DateTime<Utc>>,
+    #[serde(default)]
+    timestamp: Option<DateTime<Utc>>,
+    #[serde(rename = "bp", default, deserialize_with = "de_opt_f64_or_string")]
+    bp: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64_or_string")]
+    bid_price: Option<f64>,
+    #[serde(rename = "bs", default)]
+    bid_size: f64,
+    #[serde(rename = "ap", default, deserialize_with = "de_opt_f64_or_string")]
+    ap: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64_or_string")]
+    ask_price: Option<f64>,
+    #[serde(rename = "as", default)]
+    ask_size: f64,
+    #[serde(rename = "bx", default)]
+    bid_exchange: Option<String>,
+    #[serde(rename = "ax", default)]
+    ask_exchange: Option<String>,
+    #[serde(rename = "c", default)]
+    conditions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Quote {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = QuoteWire::deserialize(deserializer)?;
+        Ok(Self {
+            timestamp: wire
+                .t
+                .or(wire.timestamp)
+                .ok_or_else(|| serde::de::Error::missing_field("t"))?,
+            bid_price: wire
+                .bp
+                .or(wire.bid_price)
+                .ok_or_else(|| serde::de::Error::missing_field("bp"))?,
+            bid_size: wire.bid_size,
+            ask_price: wire
+                .ap
+                .or(wire.ask_price)
+                .ok_or_else(|| serde::de::Error::missing_field("ap"))?,
+            ask_size: wire.ask_size,
+            bid_exchange: wire.bid_exchange,
+            ask_exchange: wire.ask_exchange,
+            conditions: wire.conditions,
+        })
+    }
 }
 
 /// Alpaca Market Data v2 trade payload.
@@ -1090,5 +1298,58 @@ mod tests {
         )
         .unwrap();
         assert!(!opt.is_overnight_tradable());
+
+        // Dual class + asset_class payload must not fail with Serde duplicate-field error.
+        let dual_asset: Asset = serde_json::from_str(
+            r#"{"symbol":"AAPL","class":"us_equity","asset_class":"us_equity","tradable":true}"#,
+        )
+        .unwrap();
+        assert_eq!(dual_asset.asset_class, AssetClass::UsEquity);
+    }
+
+    #[test]
+    fn order_and_quote_accept_dual_alias_fields_from_live_alpaca_json() {
+        // Real Alpaca /v2/orders responses include BOTH "order_type" and "type".
+        let raw_orders = r#"[{
+            "id":"178a8d5c-6700-4a7e-b7f8-def4fb8ef739",
+            "client_order_id":"13aeec8b-1055-4d24-87cd-a405f5e023ad",
+            "symbol":"TQQQ",
+            "asset_class":"us_equity",
+            "qty":"10",
+            "order_class":"bracket",
+            "order_type":"limit",
+            "type":"limit",
+            "side":"buy",
+            "time_in_force":"day",
+            "limit_price":"75.50",
+            "status":"new",
+            "legs":[{
+                "id":"22222222-6700-4a7e-b7f8-def4fb8ef739",
+                "symbol":"TQQQ",
+                "order_type":"stop",
+                "type":"stop",
+                "side":"sell",
+                "time_in_force":"gtc",
+                "stop_price":"70.00",
+                "status":"held"
+            }]
+        }]"#;
+        let orders: Vec<Order> = serde_json::from_str(raw_orders).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].order_type, "limit");
+        assert_eq!(orders[0].legs.as_ref().unwrap()[0].order_type, "stop");
+
+        let legacy_only: Order = serde_json::from_str(
+            r#"{"id":"ord-2","symbol":"SPY","order_type":"market","side":"buy","time_in_force":"day","status":"filled"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_only.order_type, "market");
+
+        let dual_quote: Quote = serde_json::from_str(
+            r#"{"t":"2026-12-12T15:00:00Z","timestamp":"2026-12-12T15:00:00Z","bp":100.25,"bid_price":"100.25","ap":"100.30","ask_price":100.30}"#,
+        )
+        .unwrap();
+        assert_eq!(dual_quote.bid_price, 100.25);
+        assert_eq!(dual_quote.ask_price, 100.30);
     }
 }
