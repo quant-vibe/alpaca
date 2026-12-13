@@ -1,7 +1,7 @@
 //! Async Alpaca Trading API v2 & Market Data v2 REST client.
 
 use crate::config::{AlpacaClientConfig, AlpacaCredentials, AlpacaEnvironment};
-use crate::error::{redact_secrets, sanitize_error_body, AlpacaError};
+use crate::error::{parse_retry_after_secs, redact_secrets, sanitize_error_body, AlpacaError};
 use crate::models::{
     Account, Asset, AssetClass, Clock, CreateOrderRequest, EventContract, FillActivity,
     ListFillActivitiesParams, ListOrdersParams, OptionContractsResponse, Order, OrderSide,
@@ -73,7 +73,7 @@ pub fn build_alpaca_http_client(
 /// Normalize hyphenated US share-class tickers (`BRK-B` -> `BRK.B`) while leaving UUID asset IDs
 /// and non-share-class identifiers intact.
 fn normalize_asset_lookup_identifier(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(' ');
     if let Some((stem, suffix)) = trimmed.split_once('-') {
         if (1..=5).contains(&stem.len())
             && stem.bytes().all(|b| b.is_ascii_alphabetic())
@@ -205,6 +205,24 @@ impl AlpacaClient {
         })
     }
 
+    async fn read_error_body_prefix(mut resp: reqwest::Response, max_bytes: usize) -> String {
+        let mut buf = Vec::new();
+        while buf.len() < max_bytes {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = max_bytes - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     pub(crate) async fn send_json<T, B>(
         &self,
         base_url: &str,
@@ -240,13 +258,10 @@ impl AlpacaClient {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(|s| parse_retry_after_secs(s, chrono::Utc::now()));
 
         if !status.is_success() {
-            let text =
-                Self::read_body_bounded(resp, MAX_ALPACA_ERROR_BODY_BYTES, &method, path, &secrets)
-                    .await
-                    .unwrap_or_default();
+            let text = Self::read_error_body_prefix(resp, MAX_ALPACA_ERROR_BODY_BYTES).await;
             return Err(self.map_http_error(
                 status,
                 &method,
@@ -298,11 +313,8 @@ impl AlpacaClient {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let text =
-            Self::read_body_bounded(resp, MAX_ALPACA_ERROR_BODY_BYTES, &method, path, &secrets)
-                .await
-                .unwrap_or_default();
+            .and_then(|s| parse_retry_after_secs(s, chrono::Utc::now()));
+        let text = Self::read_error_body_prefix(resp, MAX_ALPACA_ERROR_BODY_BYTES).await;
         Err(self.map_http_error(
             status,
             &method,
@@ -537,9 +549,12 @@ impl AlpacaClient {
         .await
     }
 
-    /// Fetch a single open position by symbol (`GET /v2/positions/{symbol}`).
+    /// Fetch a single open position by symbol or asset UUID (`GET /v2/positions/{symbol}`).
+    ///
+    /// Normalizes US share-class tickers (`BRK-B` -> `BRK.B`) while leaving UUIDs untouched.
     pub async fn get_position(&self, symbol: &str) -> Result<Position, AlpacaError> {
-        let encoded = encode_path_segment(symbol, "symbol")?;
+        let normalized = normalize_asset_lookup_identifier(symbol);
+        let encoded = encode_path_segment(&normalized, "symbol")?;
         let path = format!("/v2/positions/{encoded}");
         self.send_json::<Position, ()>(&self.trading_base, Method::GET, &path, &[], None, false)
             .await
@@ -639,13 +654,8 @@ impl AlpacaClient {
         &self,
         client_order_id: &str,
     ) -> Result<Order, AlpacaError> {
-        let trimmed = client_order_id.trim();
-        if trimmed.is_empty() {
-            return Err(AlpacaError::Validation(
-                "client_order_id must not be empty".to_string(),
-            ));
-        }
-        let query = vec![("client_order_id".to_string(), trimmed.to_string())];
+        let validated = validate_client_order_id(client_order_id)?;
+        let query = vec![("client_order_id".to_string(), validated)];
         self.send_json::<Order, ()>(
             &self.trading_base,
             Method::GET,

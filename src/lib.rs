@@ -26,7 +26,9 @@ pub use config::{
     AlpacaCredentials, AlpacaEnvironment, ALLOWED_ALPACA_HOSTS, ALPACA_ALLOW_LIVE_TRADING_ENV,
     ALPACA_DATA_BASE_URL, ALPACA_LIVE_BASE_URL, ALPACA_PAPER_BASE_URL,
 };
-pub use error::{redact_secrets, sanitize_error_body, AlpacaError, MAX_ERROR_BODY_CHARS};
+pub use error::{
+    parse_retry_after_secs, redact_secrets, sanitize_error_body, AlpacaError, MAX_ERROR_BODY_CHARS,
+};
 pub use models::{
     Account, Asset, AssetClass, Bar, BarsResponse, Clock, CreateOrderRequest, EventContract,
     FillActivity, LatestQuotesResponse, ListFillActivitiesParams, ListOrdersParams, OptionContract,

@@ -19,6 +19,11 @@ fn validate_and_join_symbols(
 ) -> Result<String, AlpacaError> {
     let mut clean = Vec::with_capacity(symbols.len());
     for raw in symbols {
+        if raw.chars().any(char::is_control) {
+            return Err(AlpacaError::Validation(format!(
+                "invalid symbol in market data query: {raw:?}"
+            )));
+        }
         let sym = if normalize_equity {
             normalize_equity_symbol_for_alpaca(raw)
         } else {

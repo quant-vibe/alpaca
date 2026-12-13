@@ -243,6 +243,22 @@ pub fn sanitize_error_body(body: &str, secrets: &[&str]) -> String {
     compact
 }
 
+/// Parse an HTTP `Retry-After` header value per RFC 9110 §10.2.3, accepting either
+/// non-negative delay-seconds (`"120"`) or an IMF-fixdate / RFC 2822 HTTP-date
+/// (`"Wed, 21 Oct 2026 07:28:00 GMT"`). Past dates clamp to `0`.
+pub fn parse_retry_after_secs(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    chrono::DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| (dt.with_timezone(&chrono::Utc) - now).num_seconds().max(0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
