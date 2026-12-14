@@ -614,6 +614,7 @@ mod tests {
             asset_class: AssetClass::EventContract,
             avg_entry_price: "0.55".to_string(),
             qty: "10".to_string(),
+            qty_available: None,
             side: "long".to_string(),
             market_value: Some("5.50".to_string()),
             cost_basis: Some("5.50".to_string()),
@@ -700,6 +701,8 @@ mod tests {
             position_intent: None,
             outcome: Some("NO".to_string()),
             parent_order_id: None,
+            replaces: None,
+            replaced_by: None,
             legs: None,
         };
         let buy_cpi_yes = CreateOrderRequest::prediction_limit(
@@ -719,6 +722,7 @@ mod tests {
             asset_class: AssetClass::EventContract,
             avg_entry_price: "0.40".to_string(),
             qty: "not-a-number".to_string(),
+            qty_available: None,
             side: "long".to_string(),
             market_value: None,
             cost_basis: None,
@@ -739,6 +743,7 @@ mod tests {
             asset_class: AssetClass::EventContract,
             avg_entry_price: "0.40".to_string(),
             qty: "   ".to_string(),
+            qty_available: None,
             side: "long".to_string(),
             market_value: None,
             cost_basis: None,

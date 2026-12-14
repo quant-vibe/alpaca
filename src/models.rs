@@ -519,6 +519,8 @@ pub struct Position {
     pub avg_entry_price: String,
     #[serde(deserialize_with = "de_required_string_or_number")]
     pub qty: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
+    pub qty_available: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub side: String,
     #[serde(default, deserialize_with = "de_opt_string_or_number")]
@@ -916,6 +918,10 @@ pub struct Order {
     #[serde(default)]
     pub parent_order_id: Option<String>,
     #[serde(default)]
+    pub replaces: Option<String>,
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    #[serde(default)]
     pub legs: Option<Vec<Order>>,
 }
 
@@ -974,6 +980,10 @@ struct OrderWire {
     #[serde(default)]
     parent_order_id: Option<String>,
     #[serde(default)]
+    replaces: Option<String>,
+    #[serde(default)]
+    replaced_by: Option<String>,
+    #[serde(default)]
     legs: Option<Vec<Order>>,
 }
 
@@ -1014,6 +1024,8 @@ impl<'de> Deserialize<'de> for Order {
             position_intent: wire.position_intent,
             outcome: wire.outcome,
             parent_order_id: wire.parent_order_id,
+            replaces: wire.replaces,
+            replaced_by: wire.replaced_by,
             legs: wire.legs,
         })
     }
