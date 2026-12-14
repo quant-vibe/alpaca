@@ -65,7 +65,7 @@ pub fn build_alpaca_http_client(
         .map_err(|e| {
             AlpacaError::Http(format!(
                 "failed to build HTTP client: {}",
-                redact_secrets(&e.to_string(), &secrets)
+                redact_secrets(&e.without_url().to_string(), &secrets)
             ))
         })
 }
@@ -188,7 +188,7 @@ impl AlpacaClient {
         while let Some(chunk) = resp.chunk().await.map_err(|e| {
             AlpacaError::Http(format!(
                 "Alpaca {method} {path} body read error: {}",
-                redact_secrets(&e.to_string(), secrets)
+                redact_secrets(&e.without_url().to_string(), secrets)
             ))
         })? {
             if buf.len().saturating_add(chunk.len()) > max_bytes {
@@ -249,7 +249,7 @@ impl AlpacaClient {
         let resp = req.send().await.map_err(|e| {
             AlpacaError::Http(format!(
                 "Alpaca {method} {path} transport error: {}",
-                redact_secrets(&e.to_string(), &secrets)
+                redact_secrets(&e.without_url().to_string(), &secrets)
             ))
         })?;
 
@@ -301,7 +301,7 @@ impl AlpacaClient {
             .map_err(|e| {
                 AlpacaError::Http(format!(
                     "Alpaca {method} {path} transport error: {}",
-                    redact_secrets(&e.to_string(), &secrets)
+                    redact_secrets(&e.without_url().to_string(), &secrets)
                 ))
             })?;
 

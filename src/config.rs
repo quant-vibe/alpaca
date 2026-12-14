@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 use url::{Host, Url};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Canonical Alpaca Paper Trading API v2 base URL.
 pub const ALPACA_PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
@@ -128,12 +129,28 @@ pub fn validate_key_prefix(
     Ok(())
 }
 
-/// Environment-isolated Alpaca API credentials with redacted `Debug` output.
+/// Environment-isolated Alpaca API credentials with redacted `Debug` output and automatic
+/// zeroization on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AlpacaCredentials {
     api_key: String,
     api_secret: String,
 }
+
+impl Zeroize for AlpacaCredentials {
+    fn zeroize(&mut self) {
+        self.api_key.zeroize();
+        self.api_secret.zeroize();
+    }
+}
+
+impl Drop for AlpacaCredentials {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AlpacaCredentials {}
 
 impl fmt::Debug for AlpacaCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -145,8 +162,16 @@ impl fmt::Debug for AlpacaCredentials {
 }
 
 impl AlpacaCredentials {
-    /// Validate non-empty credentials and fail-closed `PK`/`AK` prefix isolation for `environment`.
+    /// Validate non-empty credentials, reject ASCII control bytes, and enforce fail-closed
+    /// `PK`/`AK` prefix isolation for `environment`.
     pub fn validate_for(&self, environment: AlpacaEnvironment) -> Result<(), AlpacaError> {
+        if self.api_key.bytes().any(|b| b.is_ascii_control())
+            || self.api_secret.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(AlpacaError::Auth(
+                "Alpaca credentials must not contain ASCII control characters".to_string(),
+            ));
+        }
         if self.api_key.is_empty() || self.api_secret.is_empty() {
             return Err(AlpacaError::Auth(format!(
                 "missing Alpaca API key/secret for {} mode",
@@ -156,16 +181,30 @@ impl AlpacaCredentials {
         validate_key_prefix(&self.api_key, environment)
     }
 
-    /// Construct credentials enforcing non-empty values and fail-closed `PK`/`AK` prefix isolation.
+    /// Construct credentials enforcing non-empty values, pre-trim ASCII control-char rejection,
+    /// and fail-closed `PK`/`AK` prefix isolation.
     pub fn new(
         environment: AlpacaEnvironment,
         api_key: impl Into<String>,
         api_secret: impl Into<String>,
     ) -> Result<Self, AlpacaError> {
+        let mut raw_key = api_key.into();
+        let mut raw_secret = api_secret.into();
+        if raw_key.bytes().any(|b| b.is_ascii_control())
+            || raw_secret.bytes().any(|b| b.is_ascii_control())
+        {
+            raw_key.zeroize();
+            raw_secret.zeroize();
+            return Err(AlpacaError::Auth(
+                "Alpaca credentials must not contain ASCII control characters".to_string(),
+            ));
+        }
         let creds = Self {
-            api_key: api_key.into().trim().to_string(),
-            api_secret: api_secret.into().trim().to_string(),
+            api_key: raw_key.trim().to_string(),
+            api_secret: raw_secret.trim().to_string(),
         };
+        raw_key.zeroize();
+        raw_secret.zeroize();
         creds.validate_for(environment)?;
         Ok(creds)
     }
@@ -199,16 +238,33 @@ impl AlpacaCredentials {
             ("ALPACA_LIVE_API_KEY", "ALPACA_LIVE_SECRET_KEY")
         };
 
-        let key = env_lookup(key_var, env_override);
-        let secret = env_lookup(sec_var, env_override);
-        if key.is_empty() || secret.is_empty() {
+        let mut raw_key = match env_override {
+            Some(map) => map.get(key_var).cloned().unwrap_or_default(),
+            None => std::env::var(key_var).unwrap_or_default(),
+        };
+        let mut raw_secret = match env_override {
+            Some(map) => map.get(sec_var).cloned().unwrap_or_default(),
+            None => std::env::var(sec_var).unwrap_or_default(),
+        };
+        if raw_key.bytes().any(|b| b.is_ascii_control())
+            || raw_secret.bytes().any(|b| b.is_ascii_control())
+        {
+            raw_key.zeroize();
+            raw_secret.zeroize();
+            return Err(AlpacaError::Auth(
+                "Alpaca credentials must not contain ASCII control characters".to_string(),
+            ));
+        }
+        if raw_key.trim().is_empty() || raw_secret.trim().is_empty() {
+            raw_key.zeroize();
+            raw_secret.zeroize();
             return Err(AlpacaError::Auth(format!(
                 "missing {key_var} and {sec_var} for Alpaca {} mode",
                 environment.as_str()
             )));
         }
 
-        let creds = Self::new(environment, key, secret)?;
+        let creds = Self::new(environment, raw_key, raw_secret)?;
         Ok((creds, allow_live))
     }
 
