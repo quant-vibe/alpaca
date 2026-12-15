@@ -883,8 +883,8 @@ mod security_tests {
 
     #[test]
     fn alpaca_client_debug_never_exposes_default_headers_or_api_secrets() {
-        let canary_key = "PKCANARY1234567890ABCDEF";
-        let canary_sec = "CANARY_ALPACA_SECRET_XYZ987654321";
+        let canary_key = "example-test-key-not-secret";
+        let canary_sec = "example-test-secret-not-secret";
         let creds = AlpacaCredentials::new(AlpacaEnvironment::Paper, canary_key, canary_sec)
             .expect("valid test credentials");
         let cfg = AlpacaClientConfig::for_environment(AlpacaEnvironment::Paper, creds, false);

@@ -1,0 +1,3 @@
+# Historical #[cfg(test)] placeholder constants since replaced in src/client.rs.
+6cef1e118e522ac9ec75e0b3f47539622662e5d9:src/client.rs:generic-api-key:872
+b11294a18adfcca7e907a58d3c2bce97184314cf:src/client.rs:generic-api-key:876
